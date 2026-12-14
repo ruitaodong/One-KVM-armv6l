@@ -85,6 +85,25 @@ In the shell, `cargo build --release` works directly; caches are shared with
 `build`, and file ownership is handed back to you on exit. Rebuild the image
 from scratch with `docker rmi onekvm-armv6`.
 
+### Cross-compiling on x86_64
+
+```sh
+docker login ghcr.io                 # if the dev image is private
+./scripts/build-armv6-cross.sh       # -> dist/one-kvm_<version>_armhf-armv6.deb
+```
+
+`build/cross/Dockerfile.x86-armv6` uses clang/lld and Rust's
+`arm-unknown-linux-gnueabihf` target (ARMv6 + VFP2). Its sysroot is copied
+out of the ARMv6 dev image (`DEV_IMAGE`, default
+`ghcr.io/ruitaodong/one-kvm-armv6-dev:latest`): Raspbian's libraries plus the
+ARMv6 FFmpeg, libjpeg-turbo and libyuv. That image is only pulled, never run,
+so no QEMU is needed, and the build runs at full x86 speed. Code is compiled
+for the ARM1176JZF-S and linked against Raspbian's ARMv6 crt files, libgcc
+and libstdc++; Ubuntu's `arm-linux-gnueabihf-gcc` would pull in ARMv7 code.
+`Depends:` comes from the sysroot's dpkg database (unversioned).
+`build`, `image` and `shell` work as in `build-armv6.sh`; the cache is
+`~/.cache/onekvm-armv6-cross/`.
+
 ### GitHub Actions
 
 `.github/workflows/build-armv6.yml` runs `scripts/build-armv6.sh`:

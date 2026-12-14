@@ -1,0 +1,94 @@
+# syntax=docker/dockerfile:1
+# One-KVM ARMv6 cross-build environment for x86_64 hosts (Raspberry Pi Zero / Zero W / Pi 1)
+#
+# Builds on an ordinary x86_64 machine, without QEMU: clang/lld and Rust's
+# arm-unknown-linux-gnueabihf target (ARMv6 + VFP2) compile against a sysroot
+# copied out of the ARMv6 dev image (build/cross/Dockerfile.armv6). That image
+# already holds Raspbian trixie's -dev packages, the minimal static FFmpeg
+# (h264_v4l2m2m only), libjpeg-turbo 3 and libyuv, all compiled for ARMv6.
+# Its files are only copied, never run, so no ARM emulation is involved.
+#
+#   docker build -f build/cross/Dockerfile.x86-armv6 -t onekvm-armv6-cross build/cross
+#   (DEV_IMAGE: the ARMv6 dev image to take the sysroot from)
+#
+# The C/C++ code is compiled by clang for arm1176jzf-s and linked against
+# Raspbian's own crt files, libgcc and libstdc++, so nothing ARMv7 ends up in
+# the binary (Debian/Ubuntu's arm-linux-gnueabihf-gcc defaults to ARMv7, and
+# its crt files and libgcc are ARMv7). The image build links a test program
+# and fails unless the result is ARMv6.
+ARG DEV_IMAGE=ghcr.io/ruitaodong/one-kvm-armv6-dev:latest
+FROM --platform=linux/arm/v6 ${DEV_IMAGE} AS armv6
+
+FROM debian:trixie-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        clang lld llvm libclang-dev pkg-config ca-certificates \
+        make perl dpkg-dev binutils-arm-linux-gnueabihf file \
+    && rm -rf /var/lib/apt/lists/*
+
+# Sysroot: headers, libraries and the dpkg database (for Depends:)
+COPY --from=armv6 /usr/include /sysroot/usr/include
+COPY --from=armv6 /usr/lib/arm-linux-gnueabihf /sysroot/usr/lib/arm-linux-gnueabihf
+COPY --from=armv6 /usr/lib/gcc/arm-linux-gnueabihf /sysroot/usr/lib/gcc/arm-linux-gnueabihf
+COPY --from=armv6 /usr/lib/ld-linux-armhf.so.3 /sysroot/usr/lib/ld-linux-armhf.so.3
+COPY --from=armv6 /usr/share/pkgconfig /sysroot/usr/share/pkgconfig
+COPY --from=armv6 /usr/local/include /sysroot/usr/local/include
+COPY --from=armv6 /usr/local/lib /sysroot/usr/local/lib
+COPY --from=armv6 /opt/ffmpeg /sysroot/opt/ffmpeg
+COPY --from=armv6 /var/lib/dpkg /sysroot/var/lib/dpkg
+# Merged /usr: /lib is /usr/lib. Absolute symlinks (e.g. libfoo.so -> /lib/...)
+# would point into this container, so re-root them in the sysroot.
+RUN ln -s usr/lib /sysroot/lib \
+    && find /sysroot -type l -lname '/*' -exec sh -c \
+        'ln -sfn "/sysroot$(readlink "$1")" "$1"' _ {} \;
+
+# Compiler and linker wrappers for ARMv6 (Pi Zero's ARM1176JZF-S, hard-float)
+RUN printf '%s\n' '#!/bin/sh' \
+        'exec clang --target=arm-linux-gnueabihf --sysroot=/sysroot -mcpu=arm1176jzf-s -mfpu=vfp -mfloat-abi=hard -marm "$@"' \
+        > /usr/local/bin/armv6-cc \
+    && printf '%s\n' '#!/bin/sh' \
+        'exec clang++ --target=arm-linux-gnueabihf --sysroot=/sysroot -mcpu=arm1176jzf-s -mfpu=vfp -mfloat-abi=hard -marm "$@"' \
+        > /usr/local/bin/armv6-c++ \
+    && printf '%s\n' '#!/bin/sh' 'exec armv6-cc -fuse-ld=lld "$@"' > /usr/local/bin/armv6-ld \
+    && chmod 755 /usr/local/bin/armv6-cc /usr/local/bin/armv6-c++ /usr/local/bin/armv6-ld \
+    && printf 'int main(void){return 0;}\n' > /tmp/t.c \
+    && armv6-ld -o /tmp/t /tmp/t.c && file /tmp/t \
+    && readelf -A /tmp/t | grep -q 'Tag_CPU_arch: v6' \
+    && rm /tmp/t /tmp/t.c
+
+# Rust for x86_64 with the ARMv6 target
+ADD --chmod=755 https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init /tmp/rustup-init
+RUN /tmp/rustup-init -y --profile minimal --target arm-unknown-linux-gnueabihf \
+    && rm /tmp/rustup-init
+ENV PATH=/root/.cargo/bin:$PATH
+
+# Cargo/cc/bindgen/pkg-config for the target. FFmpeg is found via pkg-config
+# (hwcodec, FFMPEG_STATIC), libyuv and libjpeg via ONE_KVM_LIBS_PATH, the
+# turbojpeg crate via TURBOJPEG_*: all inside the sysroot.
+# --allow-multiple-definition: libjpeg.a (for libyuv) and libturbojpeg.a both
+# contain the libjpeg functions, as in the native ARMv6 build.
+ENV CARGO_BUILD_TARGET=arm-unknown-linux-gnueabihf \
+    CC_arm_unknown_linux_gnueabihf=armv6-cc \
+    CXX_arm_unknown_linux_gnueabihf=armv6-c++ \
+    AR_arm_unknown_linux_gnueabihf=llvm-ar \
+    CARGO_TARGET_ARM_UNKNOWN_LINUX_GNUEABIHF_LINKER=armv6-ld \
+    CARGO_TARGET_ARM_UNKNOWN_LINUX_GNUEABIHF_RUSTFLAGS="-C link-arg=-Wl,--allow-multiple-definition" \
+    BINDGEN_EXTRA_CLANG_ARGS_arm_unknown_linux_gnueabihf="--sysroot=/sysroot" \
+    PKG_CONFIG_ALLOW_CROSS=1 \
+    PKG_CONFIG_SYSROOT_DIR=/sysroot \
+    PKG_CONFIG_LIBDIR=/sysroot/opt/ffmpeg/lib/pkgconfig:/sysroot/usr/local/lib/pkgconfig:/sysroot/usr/lib/arm-linux-gnueabihf/pkgconfig:/sysroot/usr/share/pkgconfig \
+    FFMPEG_STATIC=1 \
+    ONE_KVM_LIBS_PATH=/sysroot/usr/local \
+    LIBYUV_STATIC=1 \
+    TURBOJPEG_SOURCE=explicit \
+    TURBOJPEG_STATIC=1 \
+    TURBOJPEG_LIB_DIR=/sysroot/usr/local/lib \
+    TURBOJPEG_INCLUDE_DIR=/sysroot/usr/local/include \
+    LANG=C.UTF-8
+
+LABEL org.opencontainers.image.source="https://github.com/ruitaodong/One-KVM-armv6l" \
+      org.opencontainers.image.description="One-KVM ARMv6 cross-build environment for x86_64 (clang/lld, Rust arm-unknown-linux-gnueabihf, Raspbian trixie sysroot)"
+
+WORKDIR /src
+CMD ["bash"]
