@@ -113,11 +113,11 @@ build)
         DEPENDS=$(cd "$D" && dpkg-shlibdeps -O "/src/$BIN" | sed -n "s/^shlibs:Depends=//p")
         echo "Depends: $DEPENDS"
 
-        # The TC358743 EDID, loaded by one-kvm.service (ExecStartPre);
-        # v4l-utils provides v4l2-ctl.
+        # TC358743 EDIDs, loaded by one-kvm.service; v4l-utils provides v4l2-ctl
         OV=$(mktemp -d)
-        install -D -m 644 etc/tc358743-edid-1080p30.hex "$OV/etc/one-kvm/tc358743-edid-1080p30.hex"
-        install -D -m 644 etc/tc358743-edid-1080p50.hex "$OV/etc/one-kvm/tc358743-edid-1080p50.hex"
+        for f in etc/tc358743-edid-*.hex; do
+            install -D -m 644 "$f" "$OV/etc/one-kvm/${f##*/}"
+        done
 
         OUTPUT_DIR=/out DEPENDS="$DEPENDS, v4l-utils" DEB_NAME_SUFFIX=-armv6 PKG_OVERLAY="$OV" \
             bash build/package-deb.sh $T

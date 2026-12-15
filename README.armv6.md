@@ -167,14 +167,11 @@ package installs two EDIDs in `/etc/one-kvm/`, and `one-kvm.service` loads
 (`ExecStartPre`, `v4l2-ctl --set-edid`). Each load re-plugs the HDMI link, so
 the host sees the monitor reconnect when the service restarts.
 
-Why 1080p30: the Pi Zero's camera connector has 2 CSI-2 lanes. 1080p50 in
-UYVY needs about 1.84 Gbit/s, more than they carry, so the bridge drops
-lines (about 1 in 7: a 1080-line buffer holds a whole screen in ~933 lines
-plus the start of the next frame, and the picture rolls). 1080p30 needs
-about 1.19 Gbit/s, and the Pi's H.264 encoder stops at 1080p30 anyway. The
-1080p30 EDID is PiKVM's 1080p50 one with 1080p30 as the preferred and native
-mode, 1080p50 removed, 720p60 kept and the refresh range widened to 23-75 Hz.
-`tc358743-edid-1080p50.hex` is installed too, for boards with 4 lanes.
+Why 1080p30: the Pi's H.264 encoder stops at 1080p30, so a 1080p50 source
+can't be encoded live. The 1080p30 EDID is PiKVM's 1080p50 one with 1080p30
+as the preferred and native mode, 1080p50 removed, 720p60 kept and the
+refresh range widened to 23-75 Hz. `tc358743-edid-1080p50.hex` is installed
+too; select it with your own drop-in if you need it.
 
 HDMI need not be connected at startup: One-KVM treats unicam with a TC358743
 as an HDMI input that follows the source, detecting and applying its timings
