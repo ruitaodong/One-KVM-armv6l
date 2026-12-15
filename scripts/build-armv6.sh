@@ -116,6 +116,7 @@ build)
         # The TC358743 EDID, loaded by one-kvm.service (ExecStartPre);
         # v4l-utils provides v4l2-ctl.
         OV=$(mktemp -d)
+        install -D -m 644 etc/tc358743-edid-1080p30.hex "$OV/etc/one-kvm/tc358743-edid-1080p30.hex"
         install -D -m 644 etc/tc358743-edid-1080p50.hex "$OV/etc/one-kvm/tc358743-edid-1080p50.hex"
 
         OUTPUT_DIR=/out DEPENDS="$DEPENDS, v4l-utils" DEB_NAME_SUFFIX=-armv6 PKG_OVERLAY="$OV" \

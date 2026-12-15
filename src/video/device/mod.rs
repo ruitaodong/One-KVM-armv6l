@@ -169,6 +169,19 @@ pub fn resolve_video_input_config(
         {
             resolved.format = device.formats[0].format;
         }
+
+        // unicam + TC358743: unlike rk_hdmirx, the bridge converts, so it can
+        // deliver UYVY whatever the source sends, and the driver's current
+        // format is just its power-on default (RGB24). Prefer UYVY: 2/3 of
+        // RGB24's CSI-2 bandwidth, and the Pi's H.264 encoder takes it as is.
+        if is_unicam_driver(&device.driver)
+            && device
+                .formats
+                .iter()
+                .any(|format| format.format == PixelFormat::Uyvy)
+        {
+            resolved.format = PixelFormat::Uyvy;
+        }
     }
 
     resolved
@@ -258,6 +271,27 @@ mod tests {
         assert_eq!(resolved.format, PixelFormat::Nv12);
         assert_eq!(resolved.resolution, Resolution::new(1920, 1080));
         assert_eq!(resolved.fps, 60);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unicam_source_following_prefers_uyvy() {
+        let mut device = device(
+            VideoControlMode::SourceFollowing,
+            VideoInputStatus::locked(PixelFormat::Rgb24, 1920, 1080, 30.0),
+        );
+        device.driver = "unicam".into();
+        device.formats = vec![format(PixelFormat::Rgb24), format(PixelFormat::Uyvy)];
+        let resolved =
+            resolve_video_input_config(&device, PixelFormat::Rgb24, Resolution::new(1920, 1080), 30);
+        assert_eq!(resolved.format, PixelFormat::Uyvy);
+        assert_eq!(resolved.resolution, Resolution::new(1920, 1080));
+
+        // Other source-following bridges keep following the active encoding.
+        device.driver = "rk_hdmirx".into();
+        let resolved =
+            resolve_video_input_config(&device, PixelFormat::Uyvy, Resolution::new(1920, 1080), 30);
+        assert_eq!(resolved.format, PixelFormat::Rgb24);
     }
 
     #[cfg(unix)]
