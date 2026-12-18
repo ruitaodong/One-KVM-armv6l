@@ -646,13 +646,22 @@ fn is_rk628_no_signal_fingerprint(bt: &v4l2_bt_timings) -> bool {
     pclk_matches && has_vic_flag && vic == 1
 }
 
-pub fn apply_dv_timings(subdev_fd: &impl AsRawFd, timings: v4l2_dv_timings) {
+/// Returns whether the timings were applied. Raspberry Pi's unicam registers
+/// its subdev nodes read-only, so this fails there (EPERM); the caller then
+/// applies them through the video node.
+pub fn apply_dv_timings(subdev_fd: &impl AsRawFd, timings: v4l2_dv_timings) -> bool {
     match ioctl::s_dv_timings::<_, v4l2_dv_timings>(subdev_fd, timings) {
-        Ok(_) => debug!("S_DV_TIMINGS ok on subdev"),
-        Err(e) => debug!(
-            "S_DV_TIMINGS failed on subdev ({}), continuing with queried mode",
-            e
-        ),
+        Ok(_) => {
+            debug!("S_DV_TIMINGS ok on subdev");
+            true
+        }
+        Err(e) => {
+            debug!(
+                "S_DV_TIMINGS failed on subdev ({}), continuing with queried mode",
+                e
+            );
+            false
+        }
     }
 }
 

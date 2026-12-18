@@ -127,6 +127,7 @@ impl CaptureStream {
         // Probe subdev before video open (RK628: no-signal must not reach capture STREAMON).
         let mut subdev_fd_opt: Option<File> = None;
         let mut subdev_dv_mode: Option<csi_bridge::DvTimingsMode> = None;
+        let mut subdev_timings_applied = false;
 
         if let Some(subdev_path) = bridge.subdev_path.as_ref() {
             let subdev_fd = csi_bridge::open_subdev(subdev_path).map_err(|e| {
@@ -143,7 +144,7 @@ impl CaptureStream {
                         "Subdev {:?} locked: {}x{} @ {}Hz",
                         subdev_path, mode.width, mode.height, mode.pixelclock
                     );
-                    csi_bridge::apply_dv_timings(&subdev_fd, mode.raw);
+                    subdev_timings_applied = csi_bridge::apply_dv_timings(&subdev_fd, mode.raw);
                     if let Err(e) = csi_bridge::subscribe_source_change(&subdev_fd) {
                         debug!("subdev SOURCE_CHANGE subscribe failed: {}", e);
                     }
@@ -166,6 +167,22 @@ impl CaptureStream {
         // ── Phase 1: open the capture (video) node ─────────────────────
         let mut fd = open_capture_device(device_path.as_ref())
             .map_err(|e| AppError::VideoError(format!("Failed to open device: {}", e)))?;
+
+        // The subdev refused the timings (unicam registers its subdev nodes
+        // read-only): apply them through the video node, which passes them to
+        // the bridge. Without this the TC358743 keeps its 640x480 default, S_FMT
+        // follows it, and no frame matching the 1080p source ever arrives.
+        if !subdev_timings_applied {
+            if let Some(mode) = subdev_dv_mode.as_ref() {
+                match ioctl::s_dv_timings::<_, v4l2_dv_timings>(&fd, mode.raw) {
+                    Ok(_) => info!(
+                        "Applied {}x{} DV timings via the video node",
+                        mode.width, mode.height
+                    ),
+                    Err(e) => debug!("S_DV_TIMINGS on the video node failed: {}", e),
+                }
+            }
+        }
 
         let caps: V4l2rCapability = ioctl::querycap(&fd)
             .map_err(|e| AppError::VideoError(format!("Failed to query capabilities: {}", e)))?;

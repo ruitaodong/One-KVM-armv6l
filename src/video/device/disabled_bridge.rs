@@ -71,7 +71,9 @@ pub fn probe_signal_thread_timeout(
     Some(ProbeResult::NoSignal)
 }
 
-pub fn apply_dv_timings(_subdev_fd: &File, _timings: ()) {}
+pub fn apply_dv_timings(_subdev_fd: &File, _timings: ()) -> bool {
+    false
+}
 
 pub fn subscribe_source_change(_subdev_fd: &File) -> io::Result<()> {
     Ok(())
