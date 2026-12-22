@@ -22,6 +22,7 @@
 #   JOBS=N          limit parallel compile jobs
 #   CACHE=dir       Cargo downloads + build cache (default ~/.cache/onekvm-armv6)
 #   OUT_DIR=dir     where the .deb goes (default ./dist)
+#   RELEASE=name    release in the .deb name (default: git describe, e.g. v1.14)
 #   IMAGE=name:tag  build environment image name (default onekvm-armv6:latest)
 #   CACHE_FROM=ref  registry image to reuse layers from, e.g.
 #                   ghcr.io/ruitaodong/one-kvm-armv6-dev:latest
@@ -35,6 +36,10 @@ PLATFORM=linux/arm/v6
 OUT_DIR=${OUT_DIR:-$ROOT/dist}
 CACHE=${CACHE:-$HOME/.cache/onekvm-armv6}
 OWNER="$(id -u):$(id -g)"
+# Release name in the .deb file name (one-kvm_<version>_armv6-<release>.deb):
+# the git tag (v1.14), or tag-commits-gHASH between tags
+RELEASE=${RELEASE:-$(git describe --tags --always --dirty 2>/dev/null || echo dev)}
+RELEASE=$(printf '%s' "$RELEASE" | tr -c 'A-Za-z0-9_.+~-' '-')
 mkdir -p "$OUT_DIR" "$CACHE/registry" "$CACHE/git" "$CACHE/target"
 step() { printf '\n==> %s\n' "$*"; }
 
@@ -73,7 +78,7 @@ in_container() {
         -v "$CACHE/registry":/root/.cargo/registry \
         -v "$CACHE/git":/root/.cargo/git \
         -v "$OUT_DIR":/out \
-        -e OWNER="$OWNER" ${JOBS:+-e CARGO_BUILD_JOBS="$JOBS"} \
+        -e OWNER="$OWNER" -e RELEASE="$RELEASE" ${JOBS:+-e CARGO_BUILD_JOBS="$JOBS"} \
         "$IMAGE" bash -euo pipefail -c "$CMD"
 }
 FIX_OWNER='chown -R "$OWNER" /out /src/target /root/.cargo/registry /root/.cargo/git 2>/dev/null || true'
@@ -119,7 +124,7 @@ build)
             install -D -m 644 "$f" "$OV/etc/one-kvm/${f##*/}"
         done
 
-        OUTPUT_DIR=/out DEPENDS="$DEPENDS, v4l-utils" DEB_NAME_SUFFIX=-armv6 PKG_OVERLAY="$OV" \
+        OUTPUT_DIR=/out DEPENDS="$DEPENDS, v4l-utils" DEB_NAME_ARCH=armv6 DEB_NAME_SUFFIX="-$RELEASE" PKG_OVERLAY="$OV" \
             bash build/package-deb.sh $T
         cp "$BIN" /out/one-kvm-armv6
         '"$FIX_OWNER" in_container

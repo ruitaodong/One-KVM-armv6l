@@ -56,7 +56,9 @@ git clone https://github.com/ruitaodong/One-KVM-armv6l && cd One-KVM-armv6l
 ./scripts/build-armv6.sh
 ```
 
-Result: `dist/one-kvm_<version>_armhf-armv6.deb`. The first run builds the
+Result: `dist/one-kvm_<version>_armv6-<release>.deb`, e.g.
+`one-kvm_0.2.9_armv6-v1.14.deb` (`<release>` is the git tag, or
+`v1.14-3-gabc1234` between tags; set `RELEASE=` to override). The first run builds the
 build environment image; later runs reuse it and the Rust build cache in
 `~/.cache/onekvm-armv6/`.
 
@@ -89,7 +91,7 @@ from scratch with `docker rmi onekvm-armv6`.
 
 ```sh
 docker login ghcr.io                 # if the dev image is private
-./scripts/build-armv6-cross.sh       # -> dist/one-kvm_<version>_armhf-armv6.deb
+./scripts/build-armv6-cross.sh       # -> dist/one-kvm_<version>_armv6-<release>.deb
 ```
 
 `build/cross/Dockerfile.x86-armv6` uses clang/lld and Rust's
@@ -109,7 +111,7 @@ and libstdc++; Ubuntu's `arm-linux-gnueabihf-gcc` would pull in ARMv7 code.
 `.github/workflows/build-armv6.yml` runs `scripts/build-armv6.sh`:
 
 - **Push a tag** (`git tag v0.2.9-armv6 && git push origin v0.2.9-armv6`):
-  attaches `one-kvm_<version>_armhf-armv6.deb`, the bare binary and
+  attaches `one-kvm_<version>_armv6-<tag>.deb`, the bare binary and
   `SHA256SUMS` to the release for that tag.
 - **Actions → Build ARMv6 (Pi Zero / Zero W) → Run workflow**: pick the
   runner; fill in *release_tag* to publish, otherwise download the
@@ -157,7 +159,7 @@ cache is saved even if the build step times out, so a re-run continues.
 
 ```sh
 sudo apt update
-sudo apt install ./one-kvm_*_armhf-armv6.deb
+sudo apt install ./one-kvm_*_armv6-*.deb
 ldd /usr/bin/one-kvm | grep 'not found'      # prints nothing
 ```
 

@@ -48,8 +48,10 @@ package_arch() {
     fi
 
     local PKG_DIR="/tmp/one-kvm-pkg-$$"
-    # DEB_NAME_SUFFIX tells otherwise identical armhf packages apart (e.g. -armv6)
-    local DEB_PATH="$OUTPUT_DIR/one-kvm_${VERSION}_${DEB_ARCH}${DEB_NAME_SUFFIX:-}.deb"
+    # File name only: DEB_NAME_ARCH replaces the architecture (e.g. armv6 for
+    # armhf), DEB_NAME_SUFFIX is appended (e.g. -v1.14). The package's own
+    # Architecture field stays $DEB_ARCH.
+    local DEB_PATH="$OUTPUT_DIR/one-kvm_${VERSION}_${DEB_NAME_ARCH:-$DEB_ARCH}${DEB_NAME_SUFFIX:-}.deb"
 
     # Create package structure
     mkdir -p "$PKG_DIR/DEBIAN"

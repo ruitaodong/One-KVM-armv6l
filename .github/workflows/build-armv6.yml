@@ -50,6 +50,8 @@ jobs:
       TAG_NAME: ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name || '') }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # tags, for the release name in the .deb file name
 
       - name: Set image name and cache dir
         run: |
@@ -167,6 +169,8 @@ jobs:
 
       - name: Build and package (scripts/build-armv6.sh)
         timeout-minutes: 320
+        env:
+          RELEASE: ${{ env.TAG_NAME }}   # empty: git describe
         run: ./scripts/build-armv6.sh build
 
       - name: Save Cargo cache
@@ -205,7 +209,7 @@ jobs:
 
             ```sh
             sudo apt update
-            sudo apt install ./one-kvm_*_armhf-armv6.deb
+            sudo apt install ./one-kvm_*_armv6-*.deb
             ```
 
             Build environment image (`linux/arm/v6`): `${{ env.DEV_IMAGE }}:${{ env.TAG_NAME }}`
