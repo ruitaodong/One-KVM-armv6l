@@ -85,6 +85,9 @@ ENV CARGO_BUILD_TARGET=arm-unknown-linux-gnueabihf \
     TURBOJPEG_STATIC=1 \
     TURBOJPEG_LIB_DIR=/sysroot/usr/local/lib \
     TURBOJPEG_INCLUDE_DIR=/sysroot/usr/local/include \
+    LIBOPUS_STATIC=1 \
+    LIBOPUS_NO_PKG=1 \
+    LIBOPUS_LIB_DIR=/sysroot/usr/local/lib \
     LANG=C.UTF-8
 
 LABEL org.opencontainers.image.source="https://github.com/ruitaodong/One-KVM-armv6l" \

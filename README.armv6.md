@@ -14,8 +14,8 @@ It is trimmed for one job: **hardware H.264 from a CSI capture bridge**.
 - UYVY frames from HDMI-CSI bridges (TC358743) go straight to the encoder,
   without color conversion (`ONE_KVM_PI_UYVY_DIRECT=0` disables this).
 - `Depends:` is computed with `dpkg-shlibdeps` from what the binary actually
-  links (libc, libstdc++, ALSA, Opus, udev).
-- FFmpeg, libjpeg-turbo 3 and libyuv are compiled once, in the build
+  links (libc, libstdc++, ALSA, udev), plus v4l-utils.
+- FFmpeg, libjpeg-turbo 3, libyuv and libopus are compiled once, in the build
   environment image, and linked statically; `cargo build` doesn't rebuild them.
 
 **The build host** is Linux with Docker. Fastest is an arm64 machine whose CPU
@@ -96,7 +96,7 @@ docker login ghcr.io                 # if the dev image is private
 `arm-unknown-linux-gnueabihf` target (ARMv6 + VFP2). Its sysroot is copied
 out of the ARMv6 dev image (`DEV_IMAGE`, default
 `ghcr.io/ruitaodong/one-kvm-armv6-dev:latest`): Raspbian's libraries plus the
-ARMv6 FFmpeg, libjpeg-turbo and libyuv. That image is only pulled, never run,
+ARMv6 FFmpeg, libjpeg-turbo, libyuv and libopus. That image is only pulled, never run,
 so no QEMU is needed, and the build runs at full x86 speed. Code is compiled
 for the ARM1176JZF-S and linked against Raspbian's ARMv6 crt files, libgcc
 and libstdc++; Ubuntu's `arm-linux-gnueabihf-gcc` would pull in ARMv7 code.

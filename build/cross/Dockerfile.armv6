@@ -20,6 +20,7 @@ FROM tianon/raspbian:trixie-slim
 ARG FFMPEG_VERSION=n7.1.1
 ARG LIBJPEG_TURBO_VERSION=3.1.4.1
 ARG LIBYUV_REV=957f295ea946cbbd13fcfc46e7066f2efa801233
+ARG OPUS_VERSION=1.5.2
 ARG RUSTUP_TIMEOUT=30m
 
 # Compilers and -dev packages. No FFmpeg from Raspbian: its libavcodec pulls
@@ -29,7 +30,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         build-essential pkg-config cmake ca-certificates xz-utils util-linux \
         clang libclang-dev \
-        libasound2-dev libudev-dev libdrm-dev libopus-dev zlib1g-dev \
+        libasound2-dev libudev-dev libdrm-dev zlib1g-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # On a 64-bit kernel uname reports "aarch64" even to 32-bit programs, which
@@ -84,6 +85,17 @@ RUN cmake -S /tmp/jpeg -B /tmp/jpeg/build -DCMAKE_BUILD_TYPE=Release \
     && make -C /tmp/jpeg/build -j"$(nproc)" install \
     && rm -rf /tmp/jpeg
 
+# libopus, static: linked into One-KVM, so the .deb doesn't depend on
+# Raspbian's libopus0. No intrinsics (their ARM ones are NEON).
+ADD https://github.com/xiph/opus.git#v${OPUS_VERSION} /tmp/opus
+RUN echo "PACKAGE_VERSION=\"${OPUS_VERSION}\"" > /tmp/opus/package_version \
+    && cmake -S /tmp/opus -B /tmp/opus/build -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=/usr/local -DCMAKE_INSTALL_LIBDIR=lib \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DBUILD_SHARED_LIBS=OFF \
+        -DOPUS_BUILD_PROGRAMS=OFF -DOPUS_BUILD_TESTING=OFF -DOPUS_DISABLE_INTRINSICS=ON \
+    && make -C /tmp/opus/build -j"$(nproc)" install \
+    && rm -rf /tmp/opus
+
 # libyuv at the revision upstream One-KVM uses (NEON paths compiled out).
 # Raspbian's own libyuv is too old (no RGB24ToNV12).
 ADD https://github.com/lemenkov/libyuv.git#${LIBYUV_REV} /tmp/yuv
@@ -116,6 +128,8 @@ RUN for i in 1 2 3; do \
 # statically (via pkg-config). ONE_KVM_LIBS_PATH: libyuv is found here.
 # TURBOJPEG_*: the turbojpeg crate links /usr/local/lib/libturbojpeg.a
 # instead of building its bundled libjpeg-turbo with cmake.
+# LIBOPUS_*: audiopus_sys links /usr/local/lib/libopus.a statically
+# (no pkg-config, which would find nothing else anyway).
 # Thin LTO: rustc is a 32-bit program here (max 4 GB address space), and
 # One-KVM's default full LTO with one codegen unit may not fit.
 # --allow-multiple-definition: libjpeg.a (for libyuv) and libturbojpeg.a
@@ -128,12 +142,15 @@ ENV PKG_CONFIG_PATH=/opt/ffmpeg/lib/pkgconfig \
     TURBOJPEG_STATIC=1 \
     TURBOJPEG_LIB_DIR=/usr/local/lib \
     TURBOJPEG_INCLUDE_DIR=/usr/local/include \
+    LIBOPUS_STATIC=1 \
+    LIBOPUS_NO_PKG=1 \
+    LIBOPUS_LIB_DIR=/usr/local/lib \
     CARGO_PROFILE_RELEASE_LTO=thin \
     RUSTFLAGS="-C link-arg=-Wl,--allow-multiple-definition"
 
 ARG SOURCE_URL=https://github.com/ruitaodong/One-KVM-armv6l
 LABEL org.opencontainers.image.source="${SOURCE_URL}" \
-      org.opencontainers.image.description="One-KVM ARMv6 build environment (Raspberry Pi OS trixie armhf: gcc, Rust, minimal FFmpeg with h264_v4l2m2m, libjpeg-turbo 3, libyuv)"
+      org.opencontainers.image.description="One-KVM ARMv6 build environment (Raspberry Pi OS trixie armhf: gcc, Rust, minimal FFmpeg with h264_v4l2m2m, libjpeg-turbo 3, libyuv, libopus)"
 
 WORKDIR /src
 CMD ["bash"]
