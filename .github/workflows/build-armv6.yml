@@ -1,23 +1,32 @@
 name: Build ARMv6 (Pi Zero / Zero W)
 
-# Runs scripts/build-armv6.sh, which compiles One-KVM natively inside a
-# Raspberry Pi OS trixie armhf (linux/arm/v6) container, pushes that build
-# environment (dev) image to GHCR as ghcr.io/<owner>/one-kvm-armv6-dev, and
-# attaches the .deb to a GitHub Release.
+# Builds the ARMv6 One-KVM .deb and attaches it to a GitHub Release.
 #
-# GitHub's ubuntu-24.04-arm runners (Azure Cobalt 100, Neoverse N2) run
-# 32-bit ARM code natively, so no QEMU is needed. On a runner that can't,
-# the job fails fast unless allow_qemu is set (a build under QEMU takes many
-# hours). The Cargo cache is saved even when the build step times out, so
-# re-running the workflow continues where it stopped.
+# 1. dev-image: the ARMv6 build environment (build/cross/Dockerfile.armv6:
+#    Raspbian trixie, FFmpeg, libjpeg-turbo, libyuv, libopus), pushed to
+#    ghcr.io/<owner>/one-kvm-armv6-dev. Tagged with a hash of the Dockerfile
+#    and rebuilt only when that changes. Building it runs ARM code: natively
+#    where the runner's CPU has a 32-bit mode, otherwise under QEMU (slow, but
+#    only on the rare runs that change the Dockerfile).
+# 2. build: by default cross-compiles on an x86_64 runner
+#    (scripts/build-armv6-cross.sh, sysroot copied from the dev image, no ARM
+#    code executed). method=native instead compiles inside the dev image
+#    (scripts/build-armv6.sh) on a runner that runs 32-bit ARM natively,
+#    e.g. a self-hosted OCI Ampere A1.
+# 3. release: attaches the .deb, binary and checksums to the tag's release.
 on:
   push:
     tags:
       - "*"
   workflow_dispatch:
     inputs:
+      method:
+        description: "cross (x86_64 runner, default) or native (32-bit ARM runner)"
+        type: choice
+        options: [cross, native]
+        default: cross
       runner:
-        description: "ubuntu-24.04-arm (GitHub) or self-hosted (e.g. an OCI Ampere A1 VM)"
+        description: "Runner for the dev image and native builds: ubuntu-24.04-arm (GitHub) or self-hosted (e.g. an OCI Ampere A1 VM)"
         type: choice
         options: [ubuntu-24.04-arm, self-hosted]
         default: ubuntu-24.04-arm
@@ -26,7 +35,7 @@ on:
         type: string
         default: ""
       allow_qemu:
-        description: "If the runner can't run 32-bit ARM natively, build under QEMU (many hours) instead of failing"
+        description: "native method only: build under QEMU (many hours) if the runner can't run 32-bit ARM natively"
         type: boolean
         default: false
 
@@ -37,30 +46,35 @@ concurrency:
   group: armv6-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  # the release this run publishes to, if any
+  TAG_NAME: ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name || '') }}
+
 jobs:
-  build:
+  dev-image:
     runs-on: ${{ inputs.runner || 'ubuntu-24.04-arm' }}
     timeout-minutes: 360
     permissions:
-      contents: write   # GitHub Release
-      packages: write   # GHCR dev image
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.name.outputs.image }}
     env:
       IMAGE: onekvm-armv6:latest
-      # the release this run publishes to, if any
-      TAG_NAME: ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name || '') }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0   # tags, for the release name in the .deb file name
 
-      - name: Set image name and cache dir
+      - name: Image name
+        id: name
         run: |
-          # Cargo cache outside the checkout (actions/cache rejects "..")
-          echo "CACHE=${RUNNER_TEMP}/armv6-cache" >> "$GITHUB_ENV"
-          DEV_IMAGE="ghcr.io/$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')/one-kvm-armv6-dev"
-          echo "DEV_IMAGE=${DEV_IMAGE}" >> "$GITHUB_ENV"
-          # layers are reused from the last pushed image (skipped if there is none)
-          echo "CACHE_FROM=${DEV_IMAGE}:latest" >> "$GITHUB_ENV"
+          repo="ghcr.io/$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')/one-kvm-armv6-dev"
+          tag="df-$(sha256sum build/cross/Dockerfile.armv6 | cut -c1-12)"
+          {
+            echo "DEV_REPO=${repo}"
+            echo "DEV_TAG=${tag}"
+            echo "CACHE_FROM=${repo}:latest"
+          } >> "$GITHUB_ENV"
+          echo "image=${repo}:${tag}" >> "$GITHUB_OUTPUT"
 
       - name: Log in to GHCR
         uses: docker/login-action@v3
@@ -69,55 +83,188 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Native check without guessing from uname -m (which reports aarch64,
-      # armv8l or armv7l depending on Docker's personality handling and the
-      # QEMU version): first make sure no QEMU handler for 32-bit ARM is
-      # registered, then run the build's base image. If it runs, nothing but
-      # the CPU can have run it. QEMU is opt-in (allow_qemu): a build under
-      # emulation takes many hours, so by default this fails fast instead.
+      - name: Already built for this Dockerfile?
+        id: exists
+        run: |
+          if docker manifest inspect "${DEV_REPO}:${DEV_TAG}" >/dev/null 2>&1; then
+            echo "${DEV_REPO}:${DEV_TAG} exists; not rebuilding."
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Native if the CPU runs 32-bit ARM: with no QEMU handler registered, the
+      # base image can only run on the CPU itself. Otherwise QEMU.
       - name: Check for native 32-bit ARM
         id: arch
-        env:
-          BASE: tianon/raspbian:trixie-slim
-          ALLOW_QEMU: ${{ inputs.allow_qemu || false }}
+        if: steps.exists.outputs.found != 'true'
         run: |
           lscpu | grep -i 'op-mode' || true
           for f in /proc/sys/fs/binfmt_misc/qemu-arm /proc/sys/fs/binfmt_misc/qemu-armeb; do
             if [ -e "$f" ] && grep -qx enabled "$f"; then
-              echo "Disabling ${f##*/} binfmt handler"
               echo 0 | sudo -n tee "$f" >/dev/null || true
             fi
           done
-          if grep -qsx enabled /proc/sys/fs/binfmt_misc/qemu-arm; then
-            echo "::error::A qemu-arm binfmt handler is registered and couldn't be disabled; can't tell native from emulated."
-            exit 1
-          fi
-          docker pull -q --platform linux/arm/v6 "$BASE" >/dev/null
-          if docker run --rm --platform linux/arm/v6 "$BASE" true; then
-            echo "32-bit ARM runs natively (no emulator registered)."
+          docker pull -q --platform linux/arm/v6 tianon/raspbian:trixie-slim >/dev/null
+          if ! grep -qsx enabled /proc/sys/fs/binfmt_misc/qemu-arm \
+             && docker run --rm --platform linux/arm/v6 tianon/raspbian:trixie-slim true; then
             echo "native=true" >> "$GITHUB_OUTPUT"
-          elif [ "${ALLOW_QEMU}" = true ]; then
-            echo "::warning::This runner can't run 32-bit ARM natively; building under QEMU (many hours)."
-            echo "native=false" >> "$GITHUB_OUTPUT"
           else
-            echo "::error::This runner can't run 32-bit ARM natively. Use a runner that can (ubuntu-24.04-arm, an OCI Ampere A1) or run the workflow with allow_qemu."
-            exit 1
+            echo "::notice::No 32-bit ARM mode on this runner; building the dev image under QEMU."
+            echo "native=false" >> "$GITHUB_OUTPUT"
           fi
 
-      # ARMv6 has no DMB/DSB/ISB; its code issues memory barriers as CP15
-      # writes, which ARMv8 kernels trap and emulate by default
-      # (abi.cp15_barrier=1). Every atomic in rustc, LLVM and cargo then
-      # costs a kernel round trip, slowing a native build several-fold.
-      # 2 = the CPU executes them itself. Kernel-wide, harmless.
+      # ARMv6 barriers are CP15 instructions, which arm64 kernels emulate by
+      # default (abi.cp15_barrier=1), making native ARMv6 code several times
+      # slower. 2 = the CPU executes them.
       - name: Let the CPU execute ARMv6 barriers (abi.cp15_barrier=2)
         if: steps.arch.outputs.native == 'true'
         run: |
           for k in cp15_barrier setend; do
             f=/proc/sys/abi/$k
             [ -e "$f" ] || continue
-            echo "abi.$k was $(cat "$f")"
-            echo 2 | sudo -n tee "$f" >/dev/null \
-              || echo "::warning::Could not set abi.$k=2; ARMv6 code will run much slower"
+            echo 2 | sudo -n tee "$f" >/dev/null || echo "::warning::Could not set abi.$k=2"
+            echo "abi.$k is $(cat "$f")"
+          done
+
+      - name: Set up QEMU (arm)
+        if: steps.exists.outputs.found != 'true' && steps.arch.outputs.native != 'true'
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm
+
+      - name: Build and push the dev image
+        if: steps.exists.outputs.found != 'true'
+        run: |
+          ./scripts/build-armv6.sh image
+          tags=("${DEV_REPO}:${DEV_TAG}" "${DEV_REPO}:latest" "${DEV_REPO}:${GITHUB_SHA::7}")
+          if [ -n "${TAG_NAME}" ]; then
+            tags+=("${DEV_REPO}:$(printf '%s' "${TAG_NAME}" | tr -c 'A-Za-z0-9_.-' '-')")
+          fi
+          for t in "${tags[@]}"; do
+            docker tag "${IMAGE}" "$t"
+            docker push "$t"
+          done
+
+      - name: Summary
+        run: |
+          echo "Dev image: ${DEV_REPO}:${DEV_TAG}" >> "$GITHUB_STEP_SUMMARY"
+
+  # Default: cross-compile on x86_64. Executes no ARM code, so no QEMU.
+  build-cross:
+    needs: dev-image
+    if: inputs.method != 'native'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: read
+    env:
+      DEV_IMAGE: ${{ needs.dev-image.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # tags, for the release name in the .deb file name
+
+      - name: Cache dir
+        run: echo "CACHE=${RUNNER_TEMP}/armv6-cross-cache" >> "$GITHUB_ENV"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Restore Cargo cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.CACHE }}
+          key: armv6-cross-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            armv6-cross-${{ hashFiles('Cargo.lock') }}-
+            armv6-cross-
+
+      - name: Build and package (scripts/build-armv6-cross.sh)
+        env:
+          RELEASE: ${{ env.TAG_NAME }}   # empty: git describe
+        run: ./scripts/build-armv6-cross.sh build
+
+      - name: Save Cargo cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.CACHE }}
+          key: armv6-cross-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum -- *.deb one-kvm-armv6 | tee SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: one-kvm-armv6
+          path: dist/
+          if-no-files-found: error
+
+  # method=native: compile inside the dev image on a runner that runs 32-bit
+  # ARM natively (or under QEMU with allow_qemu, many hours).
+  build-native:
+    needs: dev-image
+    if: inputs.method == 'native'
+    runs-on: ${{ inputs.runner || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 360
+    permissions:
+      contents: read
+      packages: read
+    env:
+      IMAGE: onekvm-armv6:latest
+      CACHE_FROM: ${{ needs.dev-image.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Cache dir
+        run: echo "CACHE=${RUNNER_TEMP}/armv6-cache" >> "$GITHUB_ENV"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check for native 32-bit ARM
+        id: arch
+        env:
+          ALLOW_QEMU: ${{ inputs.allow_qemu || false }}
+        run: |
+          lscpu | grep -i 'op-mode' || true
+          for f in /proc/sys/fs/binfmt_misc/qemu-arm /proc/sys/fs/binfmt_misc/qemu-armeb; do
+            if [ -e "$f" ] && grep -qx enabled "$f"; then
+              echo 0 | sudo -n tee "$f" >/dev/null || true
+            fi
+          done
+          docker pull -q --platform linux/arm/v6 tianon/raspbian:trixie-slim >/dev/null
+          if ! grep -qsx enabled /proc/sys/fs/binfmt_misc/qemu-arm \
+             && docker run --rm --platform linux/arm/v6 tianon/raspbian:trixie-slim true; then
+            echo "native=true" >> "$GITHUB_OUTPUT"
+          elif [ "${ALLOW_QEMU}" = true ]; then
+            echo "::warning::No 32-bit ARM mode on this runner; building under QEMU (many hours)."
+            echo "native=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::This runner can't run 32-bit ARM natively. Use method=cross, a runner that can (e.g. an OCI Ampere A1), or allow_qemu."
+            exit 1
+          fi
+
+      - name: Let the CPU execute ARMv6 barriers (abi.cp15_barrier=2)
+        if: steps.arch.outputs.native == 'true'
+        run: |
+          for k in cp15_barrier setend; do
+            f=/proc/sys/abi/$k
+            [ -e "$f" ] || continue
+            echo 2 | sudo -n tee "$f" >/dev/null || echo "::warning::Could not set abi.$k=2"
             echo "abi.$k is $(cat "$f")"
           done
 
@@ -127,26 +274,11 @@ jobs:
         with:
           platforms: arm
 
-      # Build environment (dev) image. Pushed right away, before the long
-      # compile, so it is published (and cached for the next run) even if
-      # the compile times out.
-      - name: Build environment (dev) image
-        run: ./scripts/build-armv6.sh image
-
-      - name: Push dev image to GHCR
+      - name: Use the dev image
         run: |
-          tags=("${DEV_IMAGE}:latest" "${DEV_IMAGE}:${GITHUB_SHA::7}")
-          if [ -n "${TAG_NAME}" ]; then
-            tags+=("${DEV_IMAGE}:$(printf '%s' "${TAG_NAME}" | tr -c 'A-Za-z0-9_.-' '-')")
-          fi
-          for t in "${tags[@]}"; do
-            docker tag "${IMAGE}" "$t"
-            docker push "$t"
-          done
-          { echo "### Dev image"; printf -- '- `%s`\n' "${tags[@]}"; } >> "$GITHUB_STEP_SUMMARY"
+          docker pull --platform linux/arm/v6 "${CACHE_FROM}"
+          docker tag "${CACHE_FROM}" "${IMAGE}"
 
-      # Cargo registry/git + target dir. A new key every run, so a run that
-      # timed out still saves its progress for the next one.
       - name: Restore Cargo cache
         uses: actions/cache/restore@v4
         with:
@@ -156,21 +288,17 @@ jobs:
             armv6-cargo-${{ hashFiles('Cargo.lock') }}-
             armv6-cargo-
 
-      # Fetch crates with the host's cargo (fast, and much faster than under
-      # QEMU); the registry layout doesn't depend on the architecture.
       - name: Prefetch crates on the host
         run: |
           mkdir -p "${CACHE}/registry" "${CACHE}/git" "${CACHE}/target"
           if command -v cargo >/dev/null; then
             CARGO_HOME="${CACHE}" cargo fetch --locked --target arm-unknown-linux-gnueabihf
-          else
-            echo "No host cargo; crates are fetched inside the container."
           fi
 
       - name: Build and package (scripts/build-armv6.sh)
         timeout-minutes: 320
         env:
-          RELEASE: ${{ env.TAG_NAME }}   # empty: git describe
+          RELEASE: ${{ env.TAG_NAME }}
         run: ./scripts/build-armv6.sh build
 
       - name: Save Cargo cache
@@ -182,9 +310,7 @@ jobs:
 
       - name: Checksums
         working-directory: dist
-        run: |
-          sha256sum *.deb one-kvm-armv6 > SHA256SUMS
-          cat SHA256SUMS
+        run: sha256sum -- *.deb one-kvm-armv6 | tee SHA256SUMS
 
       - uses: actions/upload-artifact@v4
         with:
@@ -192,8 +318,21 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  release:
+    needs: [dev-image, build-cross, build-native]
+    if: >-
+      always() && (startsWith(github.ref, 'refs/tags/') || inputs.release_tag != '') &&
+      (needs.build-cross.result == 'success' || needs.build-native.result == 'success')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: one-kvm-armv6
+          path: dist
+
       - name: Publish GitHub Release
-        if: env.TAG_NAME != ''
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.TAG_NAME }}
@@ -212,7 +351,7 @@ jobs:
             sudo apt install ./one-kvm_*_armv6-*.deb
             ```
 
-            Build environment image (`linux/arm/v6`): `${{ env.DEV_IMAGE }}:${{ env.TAG_NAME }}`
+            Build environment image (`linux/arm/v6`): `${{ needs.dev-image.outputs.image }}`
           files: |
             dist/*.deb
             dist/one-kvm-armv6
