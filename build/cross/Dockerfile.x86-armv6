@@ -27,11 +27,12 @@ RUN apt-get update \
         make perl dpkg-dev binutils-arm-linux-gnueabihf file \
     && rm -rf /var/lib/apt/lists/*
 
-# Sysroot: headers, libraries and the dpkg database (for Depends:)
+# Sysroot: headers, libraries and the dpkg database (for Depends:).
+# All of /usr/lib: since trixie, linux-libc-dev keeps the per-architecture
+# kernel headers under /usr/lib/linux/uapi/<arch>/, and
+# /usr/include/<triplet>/asm is a symlink there.
 COPY --from=armv6 /usr/include /sysroot/usr/include
-COPY --from=armv6 /usr/lib/arm-linux-gnueabihf /sysroot/usr/lib/arm-linux-gnueabihf
-COPY --from=armv6 /usr/lib/gcc/arm-linux-gnueabihf /sysroot/usr/lib/gcc/arm-linux-gnueabihf
-COPY --from=armv6 /usr/lib/ld-linux-armhf.so.3 /sysroot/usr/lib/ld-linux-armhf.so.3
+COPY --from=armv6 /usr/lib /sysroot/usr/lib
 COPY --from=armv6 /usr/share/pkgconfig /sysroot/usr/share/pkgconfig
 COPY --from=armv6 /usr/local/include /sysroot/usr/local/include
 COPY --from=armv6 /usr/local/lib /sysroot/usr/local/lib
@@ -41,7 +42,11 @@ COPY --from=armv6 /var/lib/dpkg /sysroot/var/lib/dpkg
 # would point into this container, so re-root them in the sysroot.
 RUN ln -s usr/lib /sysroot/lib \
     && find /sysroot -type l -lname '/*' -exec sh -c \
-        'ln -sfn "/sysroot$(readlink "$1")" "$1"' _ {} \;
+        'ln -sfn "/sysroot$(readlink "$1")" "$1"' _ {} \; \
+    && for h in arm-linux-gnueabihf/asm/errno.h arm-linux-gnueabihf/bits/errno.h linux/errno.h; do \
+        test -e "/sysroot/usr/include/$h" \
+            || { echo "sysroot is missing usr/include/$h" >&2; ls -la /sysroot/usr/include/arm-linux-gnueabihf/ | head -40 >&2; exit 1; }; \
+    done
 
 # Compiler and linker wrappers for ARMv6 (Pi Zero's ARM1176JZF-S, hard-float)
 RUN printf '%s\n' '#!/bin/sh' \
