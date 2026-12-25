@@ -1,17 +1,31 @@
 param(
     [string]$Configuration = "debug",
     [string]$Target = "x86_64-pc-windows-msvc",
-    [string]$Triplet = "x64-windows-static",
+    [string]$Triplet,
     [string]$VcpkgRoot = $env:VCPKG_ROOT,
     [string]$VcpkgInstalledRoot = $env:VCPKG_INSTALLED_DIR,
-    [switch]$NoDefaultFeatures,
     [string[]]$Features = @(),
     [switch]$Package,
+    [switch]$NoDefaultFeatures,
     [Parameter(ValueFromRemainingArguments = $true)]
     [string[]]$CargoArgs = @()
 )
 
 $ErrorActionPreference = "Stop"
+
+$architecture = switch ($Target) {
+    "x86_64-pc-windows-msvc" { "amd64" }
+    "i686-pc-windows-msvc" { "x86" }
+}
+if ([string]::IsNullOrWhiteSpace($Triplet)) {
+    $Triplet = if ($architecture -eq "x86") { "x86-windows-static" } else { "x64-windows-static" }
+}
+if ($Package -and $Configuration -ne "release") {
+    throw "Packaging requires a Release build."
+}
+if ($Package -and -not $architecture) {
+    throw "Unsupported Windows packaging target '$Target'"
+}
 
 $repoRoot = Resolve-Path (Join-Path $PSScriptRoot "..\..")
 Set-Location $repoRoot
@@ -44,17 +58,19 @@ $env:VCPKG_INSTALLED_DIR = $VcpkgInstalledRoot
 $env:TURBOJPEG_SOURCE = "explicit"
 $env:TURBOJPEG_LIB_DIR = $turbojpegLibDir
 $env:TURBOJPEG_INCLUDE_DIR = $turbojpegIncludeDir
+if ($architecture -eq "x86") {
+    # audiopus_sys otherwise chooses its bundled library using the host architecture.
+    $env:OPUS_LIB_DIR = $turbojpegLibDir
+    $env:OPUS_STATIC = "1"
+}
 
-$cargoCommand = @("build", "--target", $Target)
+$cargoCommand = @("build", "--locked", "-j16", "--target", $Target)
+if ($NoDefaultFeatures) { $cargoCommand += "--no-default-features" }
 
 if ($Configuration -eq "release") {
     $cargoCommand += "--release"
 } elseif ($Configuration -ne "debug") {
     throw "Unsupported configuration '$Configuration'. Use 'debug' or 'release'."
-}
-
-if ($NoDefaultFeatures) {
-    $cargoCommand += "--no-default-features"
 }
 
 if ($Features.Count -gt 0) {
@@ -65,6 +81,7 @@ if ($Features.Count -gt 0) {
 $cargoCommand += $CargoArgs
 
 cargo @cargoCommand
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 if ($Package) {
     $metadata = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
@@ -75,7 +92,7 @@ if ($Package) {
     }
 
     $sourcePath = Join-Path $repoRoot "target/$Target/release/one-kvm.exe"
-    $targetName = "one-kvm_{0}_amd64.exe" -f $packageInfo.version
+    $targetName = "one-kvm_{0}_{1}.exe" -f $packageInfo.version, $architecture
     $targetPath = Join-Path $repoRoot "target/$Target/release/$targetName"
 
     if (-not (Test-Path $sourcePath)) {

@@ -12,6 +12,7 @@ use webrtc::api::APIBuilder;
 use webrtc::data_channel::data_channel_message::DataChannelMessage;
 use webrtc::data_channel::RTCDataChannel;
 use webrtc::ice::mdns::MulticastDnsMode;
+use webrtc::ice::udp_network::UDPNetwork;
 use webrtc::ice_transport::ice_candidate::RTCIceCandidate;
 use webrtc::ice_transport::ice_connection_state::RTCIceConnectionState;
 use webrtc::ice_transport::ice_server::RTCIceServer;
@@ -27,14 +28,15 @@ use webrtc::rtp_transceiver::rtp_codec::{
 };
 use webrtc::rtp_transceiver::RTCPFeedback;
 
-use super::config::WebRtcConfig;
+use super::config::{parse_udp_port_range, WebRtcConfig};
 use super::mdns::{default_mdns_host_name, mdns_mode};
 use super::rtp::OpusAudioTrack;
 use super::signaling::{ConnectionState, IceCandidate, SdpAnswer, SdpOffer};
 use super::video_track::{UniversalVideoTrack, UniversalVideoTrackConfig, VideoCodec};
 use crate::audio::OpusFrame;
 use crate::error::{AppError, Result};
-use crate::hid::datachannel::{parse_hid_message, HidChannelEvent};
+use crate::hid::datachannel::parse_hid_message;
+use crate::hid::input_session::HidInputSession;
 use crate::hid::HidController;
 use crate::video::codec::{h264_bitstream, h265_bitstream};
 use crate::video::pipeline::EncodedVideoFrameReceiver;
@@ -102,6 +104,8 @@ fn encoder_type_to_video_codec(encoder_type: VideoEncoderType) -> VideoCodec {
 }
 
 pub struct UniversalSession {
+    pub(crate) auth_session_id: String,
+    pub(crate) auth_session: Option<crate::auth::Session>,
     pub session_id: String,
     codec: VideoEncoderType,
     pc: Arc<RTCPeerConnection>,
@@ -232,6 +236,11 @@ impl UniversalSession {
 
         let mut setting_engine = SettingEngine::default();
         setting_engine.set_ip_filter(Box::new(is_allowed_ice_ip));
+        if let Some(range) =
+            parse_udp_port_range(config.webrtc.udp_port_range.as_deref().unwrap_or_default())?
+        {
+            setting_engine.set_udp_network(UDPNetwork::Ephemeral(range));
+        }
         let mode = mdns_mode();
         setting_engine.set_ice_multicast_dns_mode(mode);
         if mode == MulticastDnsMode::QueryAndGather {
@@ -336,6 +345,8 @@ impl UniversalSession {
         let (state_tx, state_rx) = watch::channel(ConnectionState::New);
 
         let session = Self {
+            auth_session_id: String::new(),
+            auth_session: None,
             session_id,
             codec: config.codec,
             pc,
@@ -465,44 +476,52 @@ impl UniversalSession {
 
     pub fn set_hid_controller(&mut self, hid: Arc<HidController>) {
         let hid_clone = hid.clone();
+        let auth = self.auth_session.clone();
         let data_channel = self.data_channel.clone();
 
         self.pc
             .on_data_channel(Box::new(move |dc: Arc<RTCDataChannel>| {
                 let data_channel = data_channel.clone();
                 let hid = hid_clone.clone();
+                let auth = auth.clone();
 
                 Box::pin(async move {
                     info!("Data channel with HID support: {}", dc.label());
                     *data_channel.write().await = Some(dc.clone());
 
+                    let input = Arc::new(HidInputSession::default());
+                    let close_input = input.clone();
+                    let close_hid = hid.clone();
+                    dc.on_close(Box::new(move || {
+                        let input = close_input.clone();
+                        let hid = close_hid.clone();
+                        Box::pin(async move {
+                            if let Err(error) = input.close(hid.as_ref()).await {
+                                warn!("HID release on data channel close failed: {}", error);
+                            }
+                        })
+                    }));
+                    let failed_channel = Arc::downgrade(&dc);
                     dc.on_message(Box::new(move |msg: DataChannelMessage| {
                         let hid = hid.clone();
-
-                        // webrtc-rs won't poll this future; spawn HID work for latency.
-                        tokio::spawn(async move {
+                        let auth = auth.clone();
+                        let input = input.clone();
+                        let failed_channel = failed_channel.clone();
+                        // webrtc 0.17.2 awaits this future before reading the next
+                        // message. Preserve order into the controller's FIFO.
+                        Box::pin(async move {
+                            if auth.as_ref().is_some_and(|session| session.is_expired()) {
+                                return;
+                            }
                             if let Some(event) = parse_hid_message(&msg.data) {
-                                match event {
-                                    HidChannelEvent::Keyboard(kb_event) => {
-                                        if let Err(e) = hid.send_keyboard(kb_event).await {
-                                            debug!("Failed to send keyboard event: {}", e);
-                                        }
-                                    }
-                                    HidChannelEvent::Mouse(ms_event) => {
-                                        if let Err(e) = hid.send_mouse(ms_event).await {
-                                            debug!("Failed to send mouse event: {}", e);
-                                        }
-                                    }
-                                    HidChannelEvent::Consumer(consumer_event) => {
-                                        if let Err(e) = hid.send_consumer(consumer_event).await {
-                                            debug!("Failed to send consumer event: {}", e);
-                                        }
+                                if let Err(error) = input.dispatch(hid.as_ref(), event).await {
+                                    warn!("HID data channel admission failed: {}", error);
+                                    if let Some(channel) = failed_channel.upgrade() {
+                                        let _ = channel.send(&bytes::Bytes::from_static(&[0x01])).await;
                                     }
                                 }
                             }
-                        });
-
-                        Box::pin(async {})
+                        })
                     }));
                 })
             }));

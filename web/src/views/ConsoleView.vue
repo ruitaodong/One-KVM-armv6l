@@ -8,6 +8,7 @@ import { useAuthStore } from '@/stores/auth'
 import { useWebSocket } from '@/composables/useWebSocket'
 import { useConsoleEvents } from '@/composables/useConsoleEvents'
 import { useHidWebSocket } from '@/composables/useHidWebSocket'
+import { isWebCodecsAvailable, useH264Direct } from '@/composables/useH264Direct'
 import { useWebRTC } from '@/composables/useWebRTC'
 import { useVideoSession } from '@/composables/useVideoSession'
 import { useVideoScaling, type VideoRotation } from '@/composables/useVideoScaling'
@@ -16,7 +17,7 @@ import { useTheme } from '@/composables/useTheme'
 import { useConsoleLayout } from '@/composables/useConsoleLayout'
 import { getUnifiedAudio } from '@/composables/useUnifiedAudio'
 import { getMicrophone } from '@/composables/useMicrophone'
-import { streamApi, hidApi, atxApi, atxConfigApi, authApi, uacApi } from '@/api'
+import { streamApi, hidApi, atxApi, atxConfigApi, uacApi } from '@/api'
 import { CanonicalKey, HidBackend } from '@/types/generated'
 import type { HidKeyboardEvent, HidMouseEvent } from '@/types/hid'
 import { keyboardEventToCanonicalKey, updateModifierMaskForKey } from '@/lib/keyboardMappings'
@@ -29,10 +30,12 @@ import { videoDebugLog } from '@/lib/debugLog'
 import { formatVideoDeviceLabel } from '@/lib/video-device-label'
 import { isAudioDeviceLostStateReason, isAudioStreamDeviceLostPayload } from '@/lib/streamSignal'
 import type { StreamDeviceLostEventData, StreamStateChangedEventData } from '@/types/websocket'
-import type { VideoMode } from '@/components/VideoConfigPopover.vue'
+import type { ConsoleVideoMode, VideoMode } from '@/components/VideoConfigPopover.vue'
 
 import StatusCard, { type StatusDetail, type ConnectionStatus } from '@/components/StatusCard.vue'
 import ActionBar from '@/components/ActionBar.vue'
+import { usePluginPolling } from '@/composables/usePluginPolling'
+import ChangePasswordDialog from '@/components/ChangePasswordDialog.vue'
 import ConsoleHeaderActions from '@/components/ConsoleHeaderActions.vue'
 import { provideConsoleAppearance } from '@/composables/useConsoleAppearance'
 import ConsoleStatusSummary, { type ConsoleStatusItem } from '@/components/ConsoleStatusSummary.vue'
@@ -52,15 +55,6 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import {
-  Dialog,
-  DialogContent,
-  DialogHeader,
-  DialogTitle,
-  DialogFooter,
-} from '@/components/ui/dialog'
-import { Input } from '@/components/ui/input'
-import { Label } from '@/components/ui/label'
-import {
   MonitorOff,
   RefreshCw,
   LogOut,
@@ -68,11 +62,11 @@ import {
   Moon,
   ChevronDown,
   KeyRound,
-  Loader2,
   Settings,
 } from 'lucide-vue-next'
 
 const { t, te } = useI18n()
+usePluginPolling()
 const router = useRouter()
 const systemStore = useSystemStore()
 const configStore = useConfigStore()
@@ -120,6 +114,11 @@ function setVideoRotation(rotation: VideoRotation) {
 
 const videoRef = ref<HTMLImageElement | null>(null)
 const webrtcVideoRef = ref<HTMLVideoElement | null>(null)
+const h264CanvasRef = ref<HTMLCanvasElement | null>(null)
+const preferDirectH264 = ref(localStorage.getItem('h264Transport') === 'websocket')
+const useDirectH264 = computed(() => videoMode.value === 'h264' && preferDirectH264.value && isWebCodecsAvailable())
+const useWebRtcHid = computed(() => videoMode.value !== 'mjpeg' && !useDirectH264.value)
+const h264Direct = useH264Direct(h264CanvasRef)
 const videoContainerRef = ref<HTMLDivElement | null>(null)
 const isFullscreen = ref(false)
 const videoLoading = ref(true)
@@ -149,6 +148,13 @@ const {
 } = useVideoScaling({ rotation: videoRotation })
 
 const backendFps = ref(0)
+watch(h264Direct.size, (size) => {
+  if (!useDirectH264.value || !size) return
+  updateVideoSourceSize(size.width, size.height)
+})
+watch(h264Direct.fps, (fps) => {
+  if (useDirectH264.value) backendFps.value = fps
+})
 
 interface ClientStat {
   id: string
@@ -160,7 +166,9 @@ const clientsStats = ref<Record<string, ClientStat>>({})
 const myClientId = generateUUID()
 
 const mouseMode = ref<'absolute' | 'relative'>('absolute')
-const pressedKeys = ref<CanonicalKey[]>([])
+const physicalPressedKeys = ref<CanonicalKey[]>([])
+const virtualPressedKeys = ref<CanonicalKey[]>([])
+const pressedKeys = computed(() => [...new Set([...physicalPressedKeys.value, ...virtualPressedKeys.value])])
 const keyboardLed = computed(() => ({
   capsLock: systemStore.hid?.ledState.capsLock ?? false,
   numLock: systemStore.hid?.ledState.numLock ?? false,
@@ -229,7 +237,7 @@ function syncMouseModeFromConfig() {
 const virtualKeyboardVisible = ref(false)
 const virtualKeyboardAttached = ref(true)
 const statsSheetOpen = ref(false)
-const showConnectionStats = computed(() => videoMode.value !== 'mjpeg')
+const showConnectionStats = computed(() => videoMode.value !== 'mjpeg' && !useDirectH264.value)
 const virtualKeyboardConsumerEnabled = computed(() => {
   const hid = configStore.hid
   if (!hid) return true
@@ -238,10 +246,6 @@ const virtualKeyboardConsumerEnabled = computed(() => {
 })
 
 const changePasswordDialogOpen = ref(false)
-const currentPassword = ref('')
-const newPassword = ref('')
-const confirmPassword = ref('')
-const changingPassword = ref(false)
 
 const ttydStatus = ref<{ available: boolean; running: boolean } | null>(null)
 const showTerminalDialog = ref(false)
@@ -262,6 +266,7 @@ const videoStatus = computed<ConnectionStatus>(() => {
 
   if (videoError.value) return 'error'
   if (videoLoading.value) return 'connecting'
+  if (useDirectH264.value) return h264Direct.state.value === 'playing' ? 'connected' : 'connecting'
   if (videoMode.value !== 'mjpeg') {
     if (webrtc.isConnecting.value) return 'connecting'
     if (webrtc.isConnected.value) return 'connected'
@@ -336,7 +341,8 @@ const videoDetails = computed<StatusDetail[]>(() => {
   const paused = isMjpegPaused.value
 
   const inputFmt = stream.format || 'MJPEG'
-  const outputFmt = videoMode.value === 'mjpeg' ? 'MJPEG' : `${videoMode.value.toUpperCase()} (WebRTC)`
+  const outputFmt = useDirectH264.value ? t('actionbar.directH264')
+    : videoMode.value === 'mjpeg' ? 'MJPEG' : `${videoMode.value.toUpperCase()} (WebRTC)`
   const formatDisplay = inputFmt === outputFmt ? inputFmt : `${inputFmt} → ${outputFmt}`
 
   const targetFpsValue = formatFpsValue(stream.targetFps ?? 0)
@@ -360,7 +366,7 @@ const videoDetails = computed<StatusDetail[]>(() => {
 })
 
 const hidStatus = computed(() => getHidStatus(systemStore.hid, {
-  useWebRtc: videoMode.value !== 'mjpeg',
+  useWebRtc: useWebRtcHid.value,
   dataChannelReady: webrtc.dataChannelReady.value,
   rtcConnecting: webrtc.isConnecting.value,
   rtcConnected: webrtc.isConnected.value,
@@ -471,7 +477,7 @@ const hidDetails = computed<StatusDetail[]>(() => {
 
   let channelValue: string
   let channelStatus: StatusDetail['status']
-  if (videoMode.value !== 'mjpeg') {
+  if (useWebRtcHid.value) {
     if (webrtc.dataChannelReady.value) {
       channelValue = 'DataChannel (WebRTC)'
       channelStatus = 'ok'
@@ -486,7 +492,7 @@ const hidDetails = computed<StatusDetail[]>(() => {
     channelValue = 'WebSocket'
     channelStatus = hidWs.connected.value ? 'ok' : 'warning'
   }
-  if (videoMode.value === 'mjpeg' || !webrtc.dataChannelReady.value) {
+  if (!useWebRtcHid.value || !webrtc.dataChannelReady.value) {
     if (hidWs.networkError.value) {
       channelValue += ` (${t('statusCard.networkError')})`
       channelStatus = 'warning'
@@ -786,6 +792,13 @@ async function captureFrameOverlay() {
       canvas.width = Math.max(1, Math.round(img.naturalWidth * scale))
       canvas.height = Math.max(1, Math.round(img.naturalHeight * scale))
       ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
+    } else if (useDirectH264.value) {
+      const current = h264CanvasRef.value
+      if (!current || !h264Direct.size.value) return
+      const scale = Math.min(1, MAX_WIDTH / current.width)
+      canvas.width = Math.max(1, Math.round(current.width * scale))
+      canvas.height = Math.max(1, Math.round(current.height * scale))
+      ctx.drawImage(current, 0, 0, canvas.width, canvas.height)
     } else {
       const video = webrtcVideoRef.value
       if (!video || !video.videoWidth || !video.videoHeight) return
@@ -897,6 +910,12 @@ async function connectWebRTCSerial(reason: string): Promise<boolean> {
       videoDebugLog('Discarding WebRTC connect after mode changed to MJPEG', { reason })
       return false
     }
+    if (useDirectH264.value) {
+      if (await h264Direct.connect()) return true
+      if (videoMode.value !== 'h264') return false
+      preferDirectH264.value = false
+    }
+    h264Direct.disconnect()
     return webrtc.connect()
   })()
 
@@ -913,6 +932,24 @@ async function connectWebRTCSerial(reason: string): Promise<boolean> {
     webrtcConnectTask = null
   }
 }
+
+watch(h264Direct.state, async (state) => {
+  if (!useDirectH264.value) return
+  if (state === 'playing') {
+    videoLoading.value = false
+    videoError.value = false
+    videoErrorMessage.value = ''
+    systemStore.setStreamOnline(true)
+    clearFrameOverlay()
+  } else if (state === 'failed') {
+    await webrtcConnectTask
+    if (useDirectH264.value && h264Direct.state.value === 'failed'
+      && streamSignalState.value === 'ok' && !videoRestarting.value) {
+      preferDirectH264.value = false
+      void connectWebRTCOnly('h264')
+    }
+  }
+})
 
 function handleVideoLoad() {
   if (videoMode.value === 'mjpeg') {
@@ -1088,6 +1125,7 @@ async function stopWebRTCClientActivity() {
     clearTimeout(webrtcReconnectTimeout)
     webrtcReconnectTimeout = null
   }
+  h264Direct.disconnect()
   await webrtc.disconnect()
 }
 
@@ -1107,8 +1145,7 @@ function handleStreamRecovered(_data: { device: string }) {
   } else if (!webrtc.isConnecting.value) {
     void connectWebRTCSerial('stream recovered').then(async connected => {
       if (connected) {
-        await rebindWebRTCVideo()
-        videoLoading.value = false
+        await finishEncodedVideoConnection()
       }
     })
   }
@@ -1283,7 +1320,17 @@ function handleStreamStateChanged(data: StreamStateChangedEventData) {
 
   if (state === 'error') {
     videoError.value = true
-    videoErrorMessage.value = t('console.streamError')
+    if (reason === 'mjpeg_hardware_unavailable' || reason === 'mjpeg_hardware_failed') {
+      cancelWebRTCRecovery()
+      videoRestarting.value = false
+      videoLoading.value = false
+      systemStore.setStreamOnline(false)
+      videoErrorMessage.value = reason === 'mjpeg_hardware_unavailable'
+        ? t('console.mjpegHardwareUnavailable')
+        : t('console.mjpegHardwareFailed')
+    } else {
+      videoErrorMessage.value = t('console.streamError')
+    }
   } else if (state === 'no_signal' && videoMode.value !== 'mjpeg') {
     cancelWebRTCRecovery()
     videoRestarting.value = false
@@ -1605,17 +1652,26 @@ async function connectWebRTCOnly(codec: VideoMode = 'h264') {
       sessionId: webrtc.sessionId.value,
     })
     if (success) {
-      await rebindWebRTCVideo()
-
-      videoLoading.value = false
       videoMode.value = codec
-      unifiedAudio.switchMode('webrtc')
+      await finishEncodedVideoConnection()
     } else {
       throw new Error('WebRTC connection failed')
     }
   } catch {
     markWebRTCFailure(t('console.webrtcFailed'))
   }
+}
+
+async function finishEncodedVideoConnection() {
+  if (useDirectH264.value) {
+    videoLoading.value = h264Direct.state.value !== 'playing'
+    await unifiedAudio.switchMode('ws')
+    if (unifiedAudio.volume.value > 0) void unifiedAudio.connect()
+    return
+  }
+  await rebindWebRTCVideo()
+  videoLoading.value = false
+  await unifiedAudio.switchMode('webrtc')
 }
 
 async function rebindWebRTCVideo() {
@@ -1674,6 +1730,7 @@ async function switchToWebRTC(codec: VideoMode = 'h264') {
   pendingWebRTCReadyGate = true
 
   try {
+    h264Direct.disconnect()
     if (webrtc.isConnected.value || webrtc.sessionId.value) {
       await webrtc.disconnect()
     }
@@ -1734,11 +1791,7 @@ async function switchToWebRTC(codec: VideoMode = 'h264') {
       })
     }
     if (success) {
-      await rebindWebRTCVideo()
-
-      videoLoading.value = false
-
-      unifiedAudio.switchMode('webrtc')
+      await finishEncodedVideoConnection()
     } else {
       throw new Error('WebRTC connection failed')
     }
@@ -1803,14 +1856,17 @@ function syncToServerMode(mode: VideoMode) {
   }
 }
 
-async function handleVideoModeChange(mode: VideoMode) {
+async function handleVideoModeChange(selection: ConsoleVideoMode) {
+  const direct = selection === 'h264-direct'
+  const mode = direct ? 'h264' : selection
   videoDebugLog('User requested video mode change', {
     requestedMode: mode,
     currentMode: videoMode.value,
     webrtcState: webrtc.state.value,
     sessionId: webrtc.sessionId.value,
   })
-  if (mode === videoMode.value) return
+  const sameCodec = mode === videoMode.value
+  if (sameCodec && direct === useDirectH264.value) return
   if (!videoSession.tryStartLocalSwitch()) {
     console.log('[VideoMode] Switch throttled or in progress, ignoring')
     return
@@ -1818,6 +1874,14 @@ async function handleVideoModeChange(mode: VideoMode) {
 
   try {
     await captureFrameOverlay()
+    preferDirectH264.value = direct
+    localStorage.setItem('h264Transport', direct ? 'websocket' : 'webrtc')
+
+    if (sameCodec && mode === 'h264') {
+      await stopWebRTCClientActivity()
+      await connectWebRTCOnly('h264')
+      return
+    }
 
     if (mode !== 'mjpeg') {
       mjpegTimestamp.value = 0
@@ -1900,6 +1964,7 @@ watch(webrtc.stats, (stats) => {
 }, { deep: true })
 
 watch(() => webrtc.state.value, (newState, oldState) => {
+  if (useDirectH264.value) return
   console.log('[WebRTC] State changed:', oldState, '->', newState)
   videoDebugLog('WebRTC state watcher observed change', {
     oldState,
@@ -1990,37 +2055,6 @@ async function logout() {
   router.push('/login')
 }
 
-async function handleChangePassword() {
-  if (!newPassword.value || !confirmPassword.value) {
-    toast.error(t('auth.passwordRequired'))
-    return
-  }
-
-  if (newPassword.value !== confirmPassword.value) {
-    toast.error(t('auth.passwordMismatch'))
-    return
-  }
-
-  if (newPassword.value.length < 4) {
-    toast.error(t('auth.passwordTooShort'))
-    return
-  }
-
-  changingPassword.value = true
-  try {
-    await authApi.changePassword(currentPassword.value, newPassword.value)
-
-    currentPassword.value = ''
-    newPassword.value = ''
-    confirmPassword.value = ''
-    changePasswordDialogOpen.value = false
-  } catch (e) {
-    console.info('[ChangePassword] Failed:', e)
-  } finally {
-    changingPassword.value = false
-  }
-}
-
 function openTerminal() {
   if (!showTerminal.value) return
   if (!ttydStatus.value?.running) return
@@ -2059,24 +2093,22 @@ async function handleWol(mac: string) {
   }
 }
 
-function handleHidError(_error: any, _operation: string) {
-}
-
 async function transmitKeyboardEvent(type: 'down' | 'up', key: CanonicalKey, modifier?: number) {
-  if (videoMode.value !== 'mjpeg' && webrtc.dataChannelReady.value) {
+  if (useWebRtcHid.value) {
     const event: HidKeyboardEvent = {
       type: type === 'down' ? 'keydown' : 'keyup',
       key,
       modifier,
     }
     const sent = webrtc.sendKeyboard(event)
-    if (sent) return
+    if (!sent) throw new Error('Input connection unavailable')
+    return // Do not switch transports midway through a gesture.
   }
   await hidApi.keyboard(type, key, modifier)
 }
 
 function sendKeyboardEvent(type: 'down' | 'up', key: CanonicalKey, modifier?: number) {
-  transmitKeyboardEvent(type, key, modifier).catch(err => handleHidError(err, `keyboard ${type}`))
+  void transmitKeyboardEvent(type, key, modifier).catch(() => {})
 }
 
 function cancelShortcut() {
@@ -2092,8 +2124,8 @@ async function executeShortcut(shortcut: KeyboardShortcut) {
   const controller = new AbortController()
   shortcutController = controller
   shortcutBusy.value = true
-  // Unlike the low-latency WebRTC channel (limited retransmissions), WebSocket
-  // delivers the whole chord reliably and in order, independent of video mode.
+  // Keep each shortcut chord on one reliable ordered WebSocket connection,
+  // independent of video mode.
   try {
     await executeKeyboardShortcut(shortcut, async (type, key, modifier) => {
       if (type === 'down' && hidStatus.value !== 'connected') throw new Error('HID disconnected')
@@ -2143,7 +2175,7 @@ async function toggleKeyboardLock(key: CanonicalKey.CapsLock | CanonicalKey.NumL
 }
 
 function sendMouseEvent(data: { type: 'move' | 'move_abs' | 'down' | 'up' | 'scroll'; x?: number; y?: number; button?: 'left' | 'right' | 'middle'; scroll?: number }) {
-  if (videoMode.value !== 'mjpeg' && webrtc.dataChannelReady.value) {
+  if (useWebRtcHid.value) {
     const event: HidMouseEvent = {
       type: data.type === 'move_abs' ? 'moveabs' : data.type,
       x: data.x,
@@ -2151,10 +2183,10 @@ function sendMouseEvent(data: { type: 'move' | 'move_abs' | 'down' | 'up' | 'scr
       button: data.button === 'left' ? 0 : data.button === 'middle' ? 1 : data.button === 'right' ? 2 : undefined,
       scroll: data.scroll,
     }
-    const sent = webrtc.sendMouse(event)
-    if (sent) return
+    webrtc.sendMouse(event)
+    return // Do not switch transports midway through a gesture.
   }
-  hidApi.mouse(data).catch(err => handleHidError(err, `mouse ${data.type}`))
+  void hidApi.mouse(data).catch(() => {})
 }
 
 function shouldBlockKey(e: KeyboardEvent): boolean {
@@ -2195,8 +2227,8 @@ function handleKeyDown(e: KeyboardEvent) {
     return
   }
 
-  if (!pressedKeys.value.includes(canonicalKey)) {
-    pressedKeys.value = [...pressedKeys.value, canonicalKey]
+  if (!physicalPressedKeys.value.includes(canonicalKey)) {
+    physicalPressedKeys.value = [...physicalPressedKeys.value, canonicalKey]
   }
 
   const modifierMask = updateModifierMaskForKey(activeModifierMask.value, canonicalKey, true)
@@ -2209,7 +2241,7 @@ function handleKeyUp(e: KeyboardEvent) {
   const canonicalKey = keyboardEventToCanonicalKey(e.code, e.key)
   // A local Tab/Enter can move focus before keyup. Only release keys whose
   // keydown was actually forwarded; do release them after focus moves away.
-  if (canonicalKey === undefined || !pressedKeys.value.includes(canonicalKey)) return
+  if (canonicalKey === undefined || !physicalPressedKeys.value.includes(canonicalKey)) return
   const localShortcut = document.querySelector('[data-keyboard-shortcuts]')
     || (e.target instanceof Element && e.target.closest('[data-shortcut-surface]'))
   if (!localShortcut && shouldBlockKey(e)) {
@@ -2217,14 +2249,18 @@ function handleKeyUp(e: KeyboardEvent) {
     e.stopPropagation()
   }
 
-  pressedKeys.value = pressedKeys.value.filter(k => k !== canonicalKey)
-
-  const modifierMask = updateModifierMaskForKey(activeModifierMask.value, canonicalKey, false)
-  activeModifierMask.value = modifierMask
-  sendKeyboardEvent('up', canonicalKey, modifierMask)
+  releasePhysicalKey(canonicalKey)
 }
 
-function getActiveVideoElement(): HTMLImageElement | HTMLVideoElement | null {
+function releasePhysicalKey(key: CanonicalKey) {
+  physicalPressedKeys.value = physicalPressedKeys.value.filter(k => k !== key)
+  const modifierMask = updateModifierMaskForKey(activeModifierMask.value, key, false)
+  activeModifierMask.value = modifierMask
+  sendKeyboardEvent('up', key, modifierMask)
+}
+
+function getActiveVideoElement(): HTMLImageElement | HTMLVideoElement | HTMLCanvasElement | null {
+  if (useDirectH264.value) return h264CanvasRef.value
   return videoMode.value !== 'mjpeg' ? webrtcVideoRef.value : videoRef.value
 }
 
@@ -2428,7 +2464,7 @@ function schedulePendingTouchTap(mode: 'absolute' | 'relative', x: number, y: nu
   pendingTouchTap = tap
 }
 
-function clearTouchPointer() {
+function clearTouchPointer(releaseButton = true) {
   const activePointer = touchPointer
   touchPointer = null
 
@@ -2448,14 +2484,14 @@ function clearTouchPointer() {
     }
   }
 
-  if (activePointer.leftButtonDown) {
+  if (releaseButton && activePointer.leftButtonDown) {
     flushPendingMouseMovesImmediately()
     sendMouseEvent({ type: 'up', button: 'left' })
   }
 }
 
-function resetTouchInput() {
-  clearTouchPointer()
+function resetTouchInput(releaseButton = true) {
+  clearTouchPointer(releaseButton)
   clearPendingTouchTap(false)
 }
 
@@ -2884,14 +2920,35 @@ function handleFullscreenChange() {
 function handleBlur() {
   cancelShortcut()
   resetTouchInput()
-  pressedKeys.value = []
-  activeModifierMask.value = 0
+  // A system shortcut can move focus before the browser delivers keyup.
+  for (const key of physicalPressedKeys.value.slice().reverse()) {
+    releasePhysicalKey(key)
+  }
+  virtualPressedKeys.value = []
   if (pressedMouseButton.value !== null) {
     const button = pressedMouseButton.value
     pressedMouseButton.value = null
     sendMouseEvent({ type: 'up', button })
   }
 }
+
+function handleVisibilityChange() {
+  if (document.hidden) handleBlur()
+}
+
+watch(
+  () => useWebRtcHid.value ? webrtc.dataChannelReady.value : hidWs.connected.value,
+  (ready, wasReady) => {
+    if (ready || !wasReady) return
+    resetTouchInput(false)
+    physicalPressedKeys.value = []
+    virtualPressedKeys.value = []
+    activeModifierMask.value = 0
+    pressedMouseButton.value = null
+    pendingMouseMove = null
+    accumulatedDelta = { x: 0, y: 0 }
+  },
+)
 
 function handleCursorVisibilityChange(e: Event) {
   const customEvent = e as CustomEvent<{ visible: boolean }>
@@ -2947,6 +3004,7 @@ function registerInteractionListeners() {
   window.addEventListener('hidMouseSendIntervalChanged', handleMouseSendIntervalChange as EventListener)
   window.addEventListener('storage', handleMouseSendIntervalStorage)
 
+  document.addEventListener('visibilitychange', handleVisibilityChange)
   document.addEventListener('pointerlockchange', handlePointerLockChange)
   document.addEventListener('pointerlockerror', handlePointerLockError)
   document.addEventListener('fullscreenchange', handleFullscreenChange)
@@ -2965,6 +3023,7 @@ function unregisterInteractionListeners() {
   window.removeEventListener('hidMouseSendIntervalChanged', handleMouseSendIntervalChange as EventListener)
   window.removeEventListener('storage', handleMouseSendIntervalStorage)
 
+  document.removeEventListener('visibilitychange', handleVisibilityChange)
   document.removeEventListener('pointerlockchange', handlePointerLockChange)
   document.removeEventListener('pointerlockerror', handlePointerLockError)
   document.removeEventListener('fullscreenchange', handleFullscreenChange)
@@ -3015,13 +3074,13 @@ function handleToggleVirtualKeyboard() {
 }
 
 function handleVirtualKeyDown(key: CanonicalKey) {
-  if (!pressedKeys.value.includes(key)) {
-    pressedKeys.value = [...pressedKeys.value, key]
+  if (!virtualPressedKeys.value.includes(key)) {
+    virtualPressedKeys.value = [...virtualPressedKeys.value, key]
   }
 }
 
 function handleVirtualKeyUp(key: CanonicalKey) {
-  pressedKeys.value = pressedKeys.value.filter(k => k !== key)
+  virtualPressedKeys.value = virtualPressedKeys.value.filter(k => k !== key)
 }
 
 function handleToggleMouseMode() {
@@ -3295,6 +3354,7 @@ onUnmounted(() => {
         :layout="consoleLayout"
         :mouse-mode="mouseMode"
         :video-mode="videoMode"
+        :direct-h264="useDirectH264"
         :video-rotation="videoRotation"
         :ttyd-running="ttydStatus?.running"
         :show-power="showPower"
@@ -3373,8 +3433,13 @@ onUnmounted(() => {
                   @load="handleVideoLoad"
                   @error="handleVideoError"
                 />
+                <canvas
+                  v-show="useDirectH264 && streamSignalState === 'ok'"
+                  ref="h264CanvasRef"
+                  class="size-full object-contain pointer-events-none select-none"
+                ></canvas>
                 <video
-                  v-show="videoMode !== 'mjpeg'"
+                  v-show="videoMode !== 'mjpeg' && !useDirectH264"
                   ref="webrtcVideoRef"
                   class="size-full object-contain pointer-events-none"
                   autoplay
@@ -3588,54 +3653,7 @@ onUnmounted(() => {
       :webrtc-stats="webrtc.stats.value"
     />
     <TerminalDialog v-if="showTerminal" v-model:open="showTerminalDialog" />
-    <Dialog v-model:open="changePasswordDialogOpen">
-      <DialogContent class="w-[95vw] max-w-md">
-        <DialogHeader>
-          <DialogTitle>{{ t('auth.changePassword') }}</DialogTitle>
-        </DialogHeader>
-        <div class="space-y-3 sm:space-y-4 py-2 sm:py-4">
-          <div class="space-y-2">
-            <Label for="currentPassword">{{ t('auth.currentPassword') }}</Label>
-            <Input
-              id="currentPassword"
-              v-model="currentPassword"
-              type="password"
-              autocomplete="current-password"
-              :placeholder="t('auth.currentPasswordPlaceholder')"
-            />
-          </div>
-          <div class="space-y-2">
-            <Label for="newPassword">{{ t('auth.newPassword') }}</Label>
-            <Input
-              id="newPassword"
-              v-model="newPassword"
-              type="password"
-              autocomplete="new-password"
-              :placeholder="t('auth.newPasswordPlaceholder')"
-            />
-          </div>
-          <div class="space-y-2">
-            <Label for="confirmPassword">{{ t('auth.confirmPassword') }}</Label>
-            <Input
-              id="confirmPassword"
-              v-model="confirmPassword"
-              type="password"
-              autocomplete="new-password"
-              :placeholder="t('auth.confirmPasswordPlaceholder')"
-            />
-          </div>
-        </div>
-        <DialogFooter>
-          <Button variant="outline" @click="changePasswordDialogOpen = false">
-            {{ t('common.cancel') }}
-          </Button>
-          <Button @click="handleChangePassword" :disabled="changingPassword">
-            <Loader2 v-if="changingPassword" class="size-4 mr-2 animate-spin" />
-            {{ t('common.confirm') }}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+    <ChangePasswordDialog v-model:open="changePasswordDialogOpen" />
 
   </div>
 </template>
