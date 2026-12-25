@@ -12,7 +12,9 @@ It is trimmed for one job: **hardware H.264 from a CSI capture bridge**.
 - FFmpeg is built from source as a tiny static library with only the Pi's
   V4L2 M2M H.264 encoder (`h264_v4l2m2m`, bcm2835-codec). No VAAPI, VDPAU,
   DRM, x264, x265, VP8/VP9: the package doesn't pull in Raspbian's FFmpeg and
-  its dependency tree. Other codecs simply fail One-KVM's encoder probe.
+  its dependency tree. Other codecs simply fail One-KVM's encoder probe. It
+  carries upstream's patch that rejects an encoder format smaller than the
+  frame (`build/cross/patches/0001-v4l2-m2m-...`).
 - UYVY frames from HDMI-CSI bridges (TC358743) go straight to the encoder,
   without color conversion (`ONE_KVM_PI_UYVY_DIRECT=0` disables this).
 - `Depends:` is computed from the libraries the binary actually links (libc,
@@ -61,7 +63,7 @@ git clone https://github.com/ruitaodong/One-KVM-armv6l && cd One-KVM-armv6l
 ```
 
 Result: `dist/one-kvm_<version>_armv6-<release>.deb`, e.g.
-`one-kvm_0.2.9_armv6-v1.14.deb` (`<release>` is the git tag, or
+`one-kvm_0.3.0_armv6-v1.14.deb` (`<release>` is the git tag, or
 `v1.14-3-gabc1234` between tags; set `RELEASE=` to override). The first run builds the
 build environment image; later runs reuse it and the Rust build cache in
 `~/.cache/onekvm-armv6/`.
@@ -201,6 +203,11 @@ One-KVM creates its own gadget.
 
 ## Notes
 
+- Based on upstream One-KVM v0.3.0. To take newer upstream changes:
+  `git remote add upstream https://github.com/mofeng-git/One-KVM.git`, then
+  `git fetch upstream && git merge upstream/main`. Upstream's build scripts
+  find FFmpeg, libyuv and libjpeg-turbo through pkg-config; both ARMv6 builds
+  provide the `.pc` files (libyuv ships none).
 - Release builds use thin LTO: rustc runs as a 32-bit program here and
   One-KVM's full LTO may not fit in 4 GB.
 - Crypto libraries include NEON code that is only used when the CPU has NEON,

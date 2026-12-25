@@ -64,7 +64,8 @@ else
     CUSTOM_SYSROOT=
 fi
 # Everything the sysroot is made from; a change rebuilds it
-STAMP="1|$S|$APT_SOURCE|$FFMPEG_VERSION|$LIBJPEG_TURBO_VERSION|$LIBYUV_REV|$OPUS_VERSION"
+FFMPEG_PATCH=build/cross/patches/0001-v4l2-m2m-reject-undersized-encoder-format.patch
+STAMP="2|$S|$APT_SOURCE|$FFMPEG_VERSION|$(cksum < $FFMPEG_PATCH)|$LIBJPEG_TURBO_VERSION|$LIBYUV_REV|$OPUS_VERSION"
 
 need() {
     local missing=() c
@@ -179,10 +180,13 @@ build_libs() {
         -DCMAKE_POSITION_INDEPENDENT_CODE=ON)
 
     # Minimal static FFmpeg: libavcodec + libavutil with only the V4L2 M2M
-    # H.264 encoder (the Pi's bcm2835-codec); no NEON (ARMv6 has none).
+    # H.264 encoder (the Pi's bcm2835-codec); no NEON (ARMv6 has none). With
+    # upstream One-KVM's patch that rejects an encoder format smaller than
+    # the frame.
     step "FFmpeg $FFMPEG_VERSION"
     git clone -q --depth 1 -c advice.detachedHead=false -b "$FFMPEG_VERSION" \
         https://github.com/FFmpeg/FFmpeg.git "$b/ffmpeg"
+    git -C "$b/ffmpeg" apply "$ROOT/$FFMPEG_PATCH"
     (cd "$b/ffmpeg"
      ./configure --prefix=/opt/ffmpeg --enable-cross-compile --target-os=linux \
         --cc=armv6-cc --cxx=armv6-c++ --ld=armv6-cc \
@@ -218,7 +222,8 @@ build_libs() {
     make -C "$b/opus/build" install DESTDIR="$S" >/dev/null
 
     # libyuv at the revision upstream One-KVM uses, NEON paths compiled out.
-    # Only the static library is built and installed.
+    # Only the static library is built and installed, with the pkg-config
+    # file One-KVM's build looks it up by (libyuv installs none).
     step "libyuv ${LIBYUV_REV:0:12}"
     git init -q "$b/yuv"
     git -C "$b/yuv" fetch -q --depth 1 https://github.com/lemenkov/libyuv.git "$LIBYUV_REV"
@@ -230,6 +235,17 @@ build_libs() {
     make -C "$b/yuv/build" -j"$NPROC" yuv >/dev/null
     install -m 644 "$b/yuv/build/libyuv.a" "$S/usr/local/lib/libyuv.a"
     cp -r "$b/yuv/include/." "$S/usr/local/include/"
+    cat > "$S/usr/local/lib/pkgconfig/libyuv.pc" <<'EOF'
+prefix=/usr/local
+libdir=${prefix}/lib
+includedir=${prefix}/include
+Name: libyuv
+Description: YUV conversion library
+Version: 0.0.0
+Libs: -L${libdir} -lyuv
+Libs.private: -ljpeg -lstdc++ -lm
+Cflags: -I${includedir}
+EOF
 
     rm -rf "${b:?}"
 }
@@ -253,9 +269,10 @@ prepare() {
 }
 
 # The cc crate, bindgen, pkg-config and the -sys crates all look in the
-# sysroot: hwcodec links the static FFmpeg (FFMPEG_STATIC + pkg-config),
-# libyuv and libjpeg come from ONE_KVM_LIBS_PATH, turbojpeg and audiopus_sys
-# link the prebuilt static libraries instead of building their own.
+# sysroot: One-KVM's build scripts find FFmpeg and libyuv through pkg-config
+# and link them statically (FFMPEG_STATIC, LIBYUV_STATIC); turbojpeg and
+# audiopus_sys link the prebuilt static libraries instead of building their
+# own.
 # cargo links with armv6-cc: rustc takes a linker named *-ld for a bare ld
 # and passes it raw options the clang driver rejects.
 # --allow-multiple-definition: libjpeg.a (for libyuv) and libturbojpeg.a both
@@ -274,7 +291,6 @@ export PKG_CONFIG_ALLOW_CROSS=1
 export PKG_CONFIG_SYSROOT_DIR="$S"
 export PKG_CONFIG_LIBDIR="$S/opt/ffmpeg/lib/pkgconfig:$S/usr/local/lib/pkgconfig:$S/usr/lib/arm-linux-gnueabihf/pkgconfig:$S/usr/share/pkgconfig"
 export FFMPEG_STATIC=1
-export ONE_KVM_LIBS_PATH="$S/usr/local"
 export LIBYUV_STATIC=1
 export TURBOJPEG_SOURCE=explicit
 export TURBOJPEG_STATIC=1

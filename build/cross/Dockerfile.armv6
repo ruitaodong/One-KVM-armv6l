@@ -28,7 +28,7 @@ ARG RUSTUP_TIMEOUT=30m
 # below. No curl or git: sources and rustup-init are fetched with ADD.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        build-essential pkg-config cmake ca-certificates xz-utils util-linux \
+        build-essential pkg-config cmake ca-certificates xz-utils util-linux patch \
         clang libclang-dev \
         libasound2-dev libudev-dev libdrm-dev zlib1g-dev \
     && rm -rf /var/lib/apt/lists/*
@@ -60,9 +60,12 @@ ENV LANG=C.UTF-8 \
 # encoder (the Pi's bcm2835-codec). --disable-autodetect keeps out VAAPI,
 # VDPAU, DRM, zlib, ...; the result needs nothing but libc/libm/libatomic.
 # One-KVM's other encoders (HEVC, VP8/9, VAAPI, x264) then just fail its
-# runtime probe. LGPL build, no NEON (ARMv6 has none).
+# runtime probe. LGPL build, no NEON (ARMv6 has none). With upstream
+# One-KVM's patch that rejects an encoder format smaller than the frame.
 ADD https://github.com/FFmpeg/FFmpeg.git#${FFMPEG_VERSION} /tmp/ffmpeg
+COPY patches/0001-v4l2-m2m-reject-undersized-encoder-format.patch /tmp/ffmpeg-v4l2-size.patch
 RUN cd /tmp/ffmpeg \
+    && patch -p1 < /tmp/ffmpeg-v4l2-size.patch \
     && ./configure --prefix=/opt/ffmpeg \
         --arch=arm --cpu=arm1176jzf-s --disable-neon --disable-vfpv3 --disable-armv6t2 \
         --enable-static --disable-shared --enable-pic \
@@ -73,7 +76,7 @@ RUN cd /tmp/ffmpeg \
         --enable-v4l2-m2m --enable-encoder=h264_v4l2m2m \
     && grep -q 'CONFIG_H264_V4L2M2M_ENCODER 1' config_components.h \
     && make -j"$(nproc)" install \
-    && rm -rf /tmp/ffmpeg
+    && rm -rf /tmp/ffmpeg /tmp/ffmpeg-v4l2-size.patch
 
 # libjpeg-turbo 3.x (One-KVM needs the TurboJPEG 3 API; Raspbian has 2.1).
 # No SIMD: its 32-bit ARM SIMD code is NEON, which ARMv6 doesn't have.
@@ -97,8 +100,10 @@ RUN echo "PACKAGE_VERSION=\"${OPUS_VERSION}\"" > /tmp/opus/package_version \
     && rm -rf /tmp/opus
 
 # libyuv at the revision upstream One-KVM uses (NEON paths compiled out).
-# Raspbian's own libyuv is too old (no RGB24ToNV12).
+# Raspbian's own libyuv is too old (no RGB24ToNV12). libyuv installs no
+# pkg-config file; One-KVM's build looks it up through one.
 ADD https://github.com/lemenkov/libyuv.git#${LIBYUV_REV} /tmp/yuv
+COPY libyuv-pkgconfig.sh /tmp/libyuv-pkgconfig.sh
 RUN cd /tmp/yuv \
     && cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local \
         -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
@@ -106,7 +111,8 @@ RUN cd /tmp/yuv \
         -DCMAKE_C_FLAGS="-DHAVE_JPEG -DLIBYUV_DISABLE_NEON" \
         -DCMAKE_CXX_FLAGS="-DHAVE_JPEG -DLIBYUV_DISABLE_NEON" \
     && make -C build -j"$(nproc)" install \
-    && rm -rf /tmp/yuv
+    && bash /tmp/libyuv-pkgconfig.sh /usr/local /usr/local/lib /usr/local/lib/pkgconfig \
+    && rm -rf /tmp/yuv /tmp/libyuv-pkgconfig.sh
 
 # Rust with an ARMv6 host toolchain. Last of the build steps: Docker
 # re-checks the URL on each build, so a new rustup-init release only re-runs
@@ -124,8 +130,8 @@ RUN for i in 1 2 3; do \
 
 # The C libraries built above are used as they are, so cargo doesn't compile
 # them again:
-# FFMPEG_STATIC + PKG_CONFIG_PATH: hwcodec links the minimal FFmpeg
-# statically (via pkg-config). ONE_KVM_LIBS_PATH: libyuv is found here.
+# PKG_CONFIG_PATH: One-KVM's build scripts find FFmpeg and libyuv through
+# pkg-config and link them statically (FFMPEG_STATIC, LIBYUV_STATIC).
 # TURBOJPEG_*: the turbojpeg crate links /usr/local/lib/libturbojpeg.a
 # instead of building its bundled libjpeg-turbo with cmake.
 # LIBOPUS_*: audiopus_sys links /usr/local/lib/libopus.a statically
@@ -134,9 +140,8 @@ RUN for i in 1 2 3; do \
 # One-KVM's default full LTO with one codegen unit may not fit.
 # --allow-multiple-definition: libjpeg.a (for libyuv) and libturbojpeg.a
 # both contain the libjpeg functions; upstream One-KVM links with it too.
-ENV PKG_CONFIG_PATH=/opt/ffmpeg/lib/pkgconfig \
+ENV PKG_CONFIG_PATH=/opt/ffmpeg/lib/pkgconfig:/usr/local/lib/pkgconfig \
     FFMPEG_STATIC=1 \
-    ONE_KVM_LIBS_PATH=/usr/local \
     LIBYUV_STATIC=1 \
     TURBOJPEG_SOURCE=explicit \
     TURBOJPEG_STATIC=1 \
