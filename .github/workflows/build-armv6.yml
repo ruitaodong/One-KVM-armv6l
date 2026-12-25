@@ -2,18 +2,15 @@ name: Build ARMv6 (Pi Zero / Zero W)
 
 # Builds the ARMv6 One-KVM .deb and attaches it to a GitHub Release.
 #
-# 1. dev-image: the ARMv6 build environment (build/cross/Dockerfile.armv6:
-#    Raspbian trixie, FFmpeg, libjpeg-turbo, libyuv, libopus), pushed to
-#    ghcr.io/<owner>/one-kvm-armv6-dev. Tagged with a hash of the Dockerfile
-#    and rebuilt only when that changes. Building it runs ARM code: natively
-#    where the runner's CPU has a 32-bit mode, otherwise under QEMU (slow, but
-#    only on the rare runs that change the Dockerfile).
-# 2. build: by default cross-compiles on an x86_64 runner
-#    (scripts/build-armv6-cross.sh, sysroot copied from the dev image, no ARM
-#    code executed). method=native instead compiles inside the dev image
-#    (scripts/build-armv6.sh) on a runner that runs 32-bit ARM natively,
-#    e.g. a self-hosted OCI Ampere A1.
-# 3. release: attaches the .deb, binary and checksums to the tag's release.
+# build-cross (default): scripts/build-armv6-cross.sh on an x86_64 runner.
+#   No Docker and no QEMU: Raspbian's -dev packages are unpacked as a sysroot,
+#   FFmpeg, libjpeg-turbo, libyuv and libopus are cross-compiled into it
+#   (cached), then cargo cross-compiles One-KVM.
+# method=native (manual runs): the ARMv6 build environment image
+#   (build/cross/Dockerfile.armv6, pushed to ghcr.io/<owner>/one-kvm-armv6-dev)
+#   and scripts/build-armv6.sh inside it, for a runner whose CPU runs 32-bit
+#   ARM natively, e.g. a self-hosted OCI Ampere A1.
+# release: attaches the .deb, binary and checksums to the tag's release.
 on:
   push:
     tags:
@@ -21,12 +18,12 @@ on:
   workflow_dispatch:
     inputs:
       method:
-        description: "cross (x86_64 runner, default) or native (32-bit ARM runner)"
+        description: "cross (x86_64 runner, no Docker; default) or native (dev image on a 32-bit ARM runner)"
         type: choice
         options: [cross, native]
         default: cross
       runner:
-        description: "Runner for the dev image and native builds: ubuntu-24.04-arm (GitHub) or self-hosted (e.g. an OCI Ampere A1 VM)"
+        description: "native method only: ubuntu-24.04-arm (GitHub) or self-hosted (e.g. an OCI Ampere A1 VM)"
         type: choice
         options: [ubuntu-24.04-arm, self-hosted]
         default: ubuntu-24.04-arm
@@ -51,7 +48,9 @@ env:
   TAG_NAME: ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name || '') }}
 
 jobs:
+  # method=native only: the build environment image for build-native
   dev-image:
+    if: inputs.method == 'native'
     runs-on: ${{ inputs.runner || 'ubuntu-24.04-arm' }}
     timeout-minutes: 360
     permissions:
@@ -150,36 +149,38 @@ jobs:
         run: |
           echo "Dev image: ${DEV_REPO}:${DEV_TAG}" >> "$GITHUB_STEP_SUMMARY"
 
-  # Default: cross-compile on x86_64. Executes no ARM code, so no QEMU.
+  # Default: cross-compile on x86_64. No Docker, no QEMU, no ARM code executed.
   build-cross:
-    needs: dev-image
     if: inputs.method != 'native'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
-    permissions:
-      contents: read
-      packages: read
-    env:
-      DEV_IMAGE: ${{ needs.dev-image.outputs.image }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0   # tags, for the release name in the .deb file name
 
-      - name: Cache dir
-        run: echo "CACHE=${RUNNER_TEMP}/armv6-cross-cache" >> "$GITHUB_ENV"
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld llvm libclang-dev cmake make perl pkg-config dpkg-dev binutils curl git
 
-      - name: Log in to GHCR
-        uses: docker/login-action@v3
+      # Raspbian sysroot with the cross-compiled C libraries: rebuilt by the
+      # script only when its inputs change
+      - name: Restore sysroot
+        uses: actions/cache@v4
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          path: ~/.cache/onekvm-armv6-cross
+          key: armv6-sysroot-${{ hashFiles('scripts/build-armv6-cross.sh', 'build/cross/Dockerfile.armv6') }}
 
+      # A new key every run, so a failed run still saves its progress
       - name: Restore Cargo cache
         uses: actions/cache/restore@v4
         with:
-          path: ${{ env.CACHE }}
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
           key: armv6-cross-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             armv6-cross-${{ hashFiles('Cargo.lock') }}-
@@ -194,7 +195,10 @@ jobs:
         if: always()
         uses: actions/cache/save@v4
         with:
-          path: ${{ env.CACHE }}
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
           key: armv6-cross-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Checksums
@@ -319,7 +323,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: [dev-image, build-cross, build-native]
+    needs: [build-cross, build-native]
     if: >-
       always() && (startsWith(github.ref, 'refs/tags/') || inputs.release_tag != '') &&
       (needs.build-cross.result == 'success' || needs.build-native.result == 'success')
@@ -350,8 +354,6 @@ jobs:
             sudo apt update
             sudo apt install ./one-kvm_*_armv6-*.deb
             ```
-
-            Build environment image (`linux/arm/v6`): `${{ needs.dev-image.outputs.image }}`
           files: |
             dist/*.deb
             dist/one-kvm-armv6

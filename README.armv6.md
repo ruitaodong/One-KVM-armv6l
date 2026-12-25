@@ -2,8 +2,10 @@
 
 Upstream's armhf packages are ARMv7 and crash on the Zero/Zero W with
 `Illegal instruction`. This fork builds a real ARMv6 package for
-**Raspberry Pi OS 13 (trixie)** with **no cross-compiling**: a `linux/arm/v6`
-Raspberry Pi OS container compiles One-KVM natively, exactly as on a Pi.
+**Raspberry Pi OS 13 (trixie)**, in either of two ways: cross-compiled on an
+x86_64 machine against Raspbian's own libraries (no Docker, no emulation), or
+compiled natively in a `linux/arm/v6` Raspberry Pi OS container on an arm64
+machine.
 
 It is trimmed for one job: **hardware H.264 from a CSI capture bridge**.
 
@@ -13,14 +15,15 @@ It is trimmed for one job: **hardware H.264 from a CSI capture bridge**.
   its dependency tree. Other codecs simply fail One-KVM's encoder probe.
 - UYVY frames from HDMI-CSI bridges (TC358743) go straight to the encoder,
   without color conversion (`ONE_KVM_PI_UYVY_DIRECT=0` disables this).
-- `Depends:` is computed with `dpkg-shlibdeps` from what the binary actually
-  links (libc, libstdc++, ALSA, udev), plus v4l-utils.
-- FFmpeg, libjpeg-turbo 3, libyuv and libopus are compiled once, in the build
-  environment image, and linked statically; `cargo build` doesn't rebuild them.
+- `Depends:` is computed from the libraries the binary actually links (libc,
+  libstdc++, ALSA, udev), plus v4l-utils.
+- FFmpeg, libjpeg-turbo 3, libyuv and libopus are compiled once (into the
+  cross sysroot or the build environment image) and linked statically;
+  `cargo build` doesn't rebuild them.
 
-**The build host** is Linux with Docker: an x86_64 machine with the cross
-build below, or for the native build an arm64 machine whose CPU runs 32-bit
-ARM code (Oracle Cloud Ampere A1, a Pi 4/400 on a 64-bit OS; GitHub's arm64
+**The build host** is an x86_64 Debian/Ubuntu machine for the cross build
+below (no Docker), or for the native build Linux with Docker on an arm64
+machine whose CPU runs 32-bit ARM code (Oracle Cloud Ampere A1, a Pi 4/400 on a 64-bit OS; GitHub's arm64
 runners only sometimes). Check, with no QEMU handler for 32-bit ARM
 registered (`cat /proc/sys/fs/binfmt_misc/qemu-arm` says "No such file" or
 `disabled`; disable one with `echo 0 | sudo tee /proc/sys/fs/binfmt_misc/qemu-arm`):
@@ -90,22 +93,34 @@ from scratch with `docker rmi onekvm-armv6`.
 
 ### Cross-compiling on x86_64
 
+On Debian or Ubuntu, without Docker or QEMU:
+
 ```sh
-docker login ghcr.io                 # if the dev image is private
+sudo apt-get install clang lld llvm libclang-dev cmake make perl pkg-config dpkg-dev binutils curl git npm
+# and rustup from https://rustup.rs
 ./scripts/build-armv6-cross.sh       # -> dist/one-kvm_<version>_armv6-<release>.deb
 ```
 
-`build/cross/Dockerfile.x86-armv6` uses clang/lld and Rust's
-`arm-unknown-linux-gnueabihf` target (ARMv6 + VFP2). Its sysroot is copied
-out of the ARMv6 dev image (`DEV_IMAGE`, default
-`ghcr.io/ruitaodong/one-kvm-armv6-dev:latest`): Raspbian's libraries plus the
-ARMv6 FFmpeg, libjpeg-turbo, libyuv and libopus. That image is only pulled, never run,
-so no QEMU is needed, and the build runs at full x86 speed. Code is compiled
-for the ARM1176JZF-S and linked against Raspbian's ARMv6 crt files, libgcc
-and libstdc++; Ubuntu's `arm-linux-gnueabihf-gcc` would pull in ARMv7 code.
-`Depends:` comes from the sysroot's dpkg database (unversioned).
-`build`, `image` and `shell` work as in `build-armv6.sh`; the cache is
-`~/.cache/onekvm-armv6-cross/`.
+The first run prepares a sysroot in `~/.cache/onekvm-armv6-cross/` (a few
+minutes); later runs reuse it until the library versions change:
+
+1. Raspbian trixie's armhf `-dev` packages are downloaded with apt (into a
+   private directory, verified with Raspbian's archive key) and unpacked.
+   Nothing is installed on the host.
+2. FFmpeg, libjpeg-turbo, libyuv and libopus are cross-compiled into it, at
+   the versions in `build/cross/Dockerfile.armv6`.
+
+Then cargo builds for Rust's `arm-unknown-linux-gnueabihf` target (ARMv6 +
+VFP2). C and C++ code is compiled by clang for the ARM1176JZF-S and linked by
+lld against Raspbian's ARMv6 start-up files, libgcc and libstdc++; Debian's
+and Ubuntu's `arm-linux-gnueabihf-gcc` toolchain is ARMv7 and would produce
+`Illegal instruction` on a Zero. The script refuses a sysroot whose start-up
+files are not ARMv6. `Depends:` lists the Raspbian packages that ship the
+linked libraries (unversioned).
+
+`./scripts/build-armv6-cross.sh sysroot` only prepares the sysroot, and
+`eval "$(./scripts/build-armv6-cross.sh env)"` sets up a shell for running
+`cargo build --release --features h264-only` by hand.
 
 ### GitHub Actions
 
@@ -117,18 +132,16 @@ and libstdc++; Ubuntu's `arm-linux-gnueabihf-gcc` would pull in ARMv7 code.
 - **Actions → Build ARMv6 (Pi Zero / Zero W) → Run workflow**: fill in
   *release_tag* to publish, otherwise download the `one-kvm-armv6` artifact.
 
-It runs in two stages. The build environment image
-(`build/cross/Dockerfile.armv6`) is pushed to GHCR as
-`ghcr.io/ruitaodong/one-kvm-armv6-dev:df-<hash of the Dockerfile>` (plus
-`:latest`, `:<commit>`, `:<tag>`) and rebuilt only when the Dockerfile
-changes. Building it runs ARM code: natively on a runner with a 32-bit ARM
-mode, otherwise under QEMU (an hour or more, but rare). One-KVM itself is
-then cross-compiled on an x86_64 runner (`scripts/build-armv6-cross.sh`,
-no ARM code executed). `method=native` builds inside the dev image instead
-(`scripts/build-armv6.sh`), for a runner that runs 32-bit ARM natively such
-as a self-hosted Ampere A1; GitHub's arm64 runners no longer reliably can.
+It runs `scripts/build-armv6-cross.sh` on an x86_64 runner: no Docker image,
+no QEMU. The sysroot and the Cargo build are cached between runs.
 
-Locally you can reuse the published image:
+A manual run with `method=native` builds the other way: the build
+environment image (`build/cross/Dockerfile.armv6`) is pushed to GHCR as
+`ghcr.io/ruitaodong/one-kvm-armv6-dev:df-<hash of the Dockerfile>` (plus
+`:latest`, `:<commit>`, `:<tag>`), and `scripts/build-armv6.sh` compiles
+inside it. That needs a runner that runs 32-bit ARM natively, such as a
+self-hosted Ampere A1; GitHub's arm64 runners no longer reliably can. Locally
+you can reuse the published image:
 
 ```sh
 CACHE_FROM=ghcr.io/ruitaodong/one-kvm-armv6-dev:latest ./scripts/build-armv6.sh
@@ -138,9 +151,6 @@ docker run --rm -it --platform linux/arm/v6 -v "$PWD":/src ghcr.io/ruitaodong/on
 
 New GHCR packages are private; make it public under the package's settings
 if others should pull it.
-
-The Cargo cache is saved even if the build step times out, so a re-run
-continues.
 
 ### Oracle Cloud (Always Free Ampere A1)
 

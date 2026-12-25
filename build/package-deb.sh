@@ -168,7 +168,9 @@ Description: A open and lightweight IP-KVM solution
 EOF
 
     # Build deb directly on host
-    dpkg-deb --build "$PKG_DIR" "$DEB_PATH"
+    # --root-owner-group: files are root:root in the package even when this
+    # runs as an ordinary user (the cross build does)
+    dpkg-deb --root-owner-group --build "$PKG_DIR" "$DEB_PATH"
 
     rm -rf "$PKG_DIR"
     echo "Created: $DEB_PATH"
