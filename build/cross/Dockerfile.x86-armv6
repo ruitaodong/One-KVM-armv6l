@@ -49,18 +49,41 @@ RUN ln -s usr/lib /sysroot/lib \
     done
 
 # Compiler and linker wrappers for ARMv6 (Pi Zero's ARM1176JZF-S, hard-float)
-RUN printf '%s\n' '#!/bin/sh' \
-        'exec clang --target=arm-linux-gnueabihf --sysroot=/sysroot -mcpu=arm1176jzf-s -mfpu=vfp -mfloat-abi=hard -marm "$@"' \
-        > /usr/local/bin/armv6-cc \
-    && printf '%s\n' '#!/bin/sh' \
-        'exec clang++ --target=arm-linux-gnueabihf --sysroot=/sysroot -mcpu=arm1176jzf-s -mfpu=vfp -mfloat-abi=hard -marm "$@"' \
-        > /usr/local/bin/armv6-c++ \
-    && printf '%s\n' '#!/bin/sh' 'exec armv6-cc -fuse-ld=lld "$@"' > /usr/local/bin/armv6-ld \
-    && chmod 755 /usr/local/bin/armv6-cc /usr/local/bin/armv6-c++ /usr/local/bin/armv6-ld \
+COPY --chmod=755 <<'EOF' /usr/local/bin/armv6-cc
+#!/bin/sh
+# clang for ARMv6 (ARM1176JZF-S, hard-float VFP, ARM mode) against /sysroot.
+# Our flags come after "$@": build scripts (the cc crate, configure) add
+# --target=arm-unknown-linux-gnueabihf, and the last --target wins; with that
+# spelling clang would not find an ARM linker and fall back to the host's ld.
+# -fuse-ld=lld only when linking (it is an unused-argument warning otherwise,
+# an error under -Werror).
+case "${0##*/}" in *++) cc=clang++ ;; *) cc=clang ;; esac
+link=-fuse-ld=lld
+for a in "$@"; do
+    case "$a" in -c|-S|-E|-M|-MM|-fsyntax-only) link= ;; esac
+done
+exec "$cc" "$@" --target=arm-linux-gnueabihf --sysroot=/sysroot \
+    -mcpu=arm1176jzf-s -mfpu=vfp -mfloat-abi=hard -marm $link
+EOF
+# armv6-c++: the same script (it picks clang++ by its name). armv6-ld: the
+# linker for cargo. arm-unknown-linux-gnueabihf-ar etc.: what a configure
+# script run with --host=<Rust target> looks for, e.g. libsodium-sys's.
+# The checks: compile under -Werror, link with the flags the cc crate adds,
+# and the result must be ARMv6.
+RUN ln -s armv6-cc /usr/local/bin/armv6-c++ \
+    && printf '%s\n' '#!/bin/sh' 'exec armv6-cc "$@"' > /usr/local/bin/armv6-ld \
+    && chmod 755 /usr/local/bin/armv6-ld \
+    && for t in ar ranlib strip nm objdump objcopy readelf; do \
+        ln -s "/usr/bin/arm-linux-gnueabihf-$t" "/usr/local/bin/arm-unknown-linux-gnueabihf-$t"; \
+    done \
     && printf 'int main(void){return 0;}\n' > /tmp/t.c \
+    && armv6-cc -Werror -Wall -c /tmp/t.c -o /tmp/t.o \
+    && armv6-cc -O3 -fPIC --target=arm-unknown-linux-gnueabihf -o /tmp/t /tmp/t.c \
     && armv6-ld -o /tmp/t /tmp/t.c && file /tmp/t \
     && readelf -A /tmp/t | grep -q 'Tag_CPU_arch: v6' \
-    && rm /tmp/t /tmp/t.c
+    && printf '#include <string>\nint main(){std::string s("a");return (int)s.size()-1;}\n' > /tmp/t.cpp \
+    && armv6-c++ -o /tmp/tpp /tmp/t.cpp \
+    && rm /tmp/t /tmp/t.o /tmp/t.c /tmp/tpp /tmp/t.cpp
 
 # Rust for x86_64 with the ARMv6 target
 ADD --chmod=755 https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init /tmp/rustup-init
